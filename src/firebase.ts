@@ -1,8 +1,10 @@
 import { initializeApp } from "firebase/app";
 import { getAuth } from "firebase/auth";
-import { getFirestore, doc, getDocFromServer } from "firebase/firestore";
+import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager } from "firebase/firestore";
+import { getFunctions } from "firebase/functions";
 
-// Your web app's Firebase configuration
+// Firebase web config is public by design. Access is controlled by firestore.rules
+// and by the checks inside the Cloud Functions (functions/index.js).
 const firebaseConfig = {
   apiKey: "AIzaSyB5icYhGMu-zhf05Dc1Ezjva6p_WkMO9Ag",
   authDomain: "zen-v-project.firebaseapp.com",
@@ -13,18 +15,13 @@ const firebaseConfig = {
   measurementId: "G-TWJTRDFSL7"
 };
 
-// Initialize Firebase
+// Keep in sync with setGlobalOptions({ region }) in functions/index.js
+export const FUNCTIONS_REGION = 'asia-southeast1';
+
 export const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
-export const db = getFirestore(app);
-
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if(error instanceof Error && (error.message.includes('the client is offline') || error.message.includes('unavailable'))) {
-      console.error("Please check your Firebase configuration. Ensure that you have created a Firestore database in the Firebase Console for the project 'zen-v-project'.");
-    }
-  }
-}
-testConnection();
+// Offline cache: check-ins and self-care days are saved without a connection and synced later.
+export const db = initializeFirestore(app, {
+  localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+});
+export const functions = getFunctions(app, FUNCTIONS_REGION);

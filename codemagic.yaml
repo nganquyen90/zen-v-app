@@ -31,8 +31,9 @@ workflows:
           if [ -d "android" ]; then
             echo "Đang build Android APK..."
             cd android
-            # Dùng gradle hệ thống thay vì gradlew để tránh lỗi tải wrapper từ github (đang bị 500)
-            gradle assembleDebug
+            # Dùng Gradle wrapper để đúng phiên bản Gradle mà project yêu cầu
+            chmod +x gradlew
+            ./gradlew assembleDebug
           else
             echo "Thư mục 'android' không tồn tại. Bỏ qua build Android."
             echo "Gợi ý: Chạy 'npx cap add android' ở máy local của bạn trước khi push code."

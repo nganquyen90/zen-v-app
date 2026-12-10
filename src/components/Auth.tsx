@@ -1,9 +1,13 @@
 import { useState, FormEvent, useEffect, useMemo } from 'react';
 import { auth, db } from '../firebase';
-import { 
-  signInWithEmailAndPassword, 
-  createUserWithEmailAndPassword 
+import {
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  sendPasswordResetEmail,
+  GoogleAuthProvider,
+  signInWithPopup,
 } from 'firebase/auth';
+import { Capacitor } from '@capacitor/core';
 import { doc, setDoc } from 'firebase/firestore';
 import { Leaf, Mail, Lock, Loader2, Globe } from 'lucide-react';
 import { motion } from 'motion/react';
@@ -24,6 +28,11 @@ const TRANSLATIONS = {
     switchSignUp: "Chưa có tài khoản? Đăng ký",
     switchSignIn: "Đã có tài khoản? Đăng nhập",
     anon: "Học sinh ẩn danh",
+    forgot: "Quên mật khẩu?",
+    resetSent: "Đã gửi email đặt lại mật khẩu. Hãy kiểm tra hộp thư (cả mục Spam) nhé.",
+    resetNeedEmail: "Nhập email của bạn ở trên rồi bấm lại \"Quên mật khẩu?\".",
+    google: "Tiếp tục với Google",
+    or: "hoặc",
     quotes: [
       "Mọi chuyện rồi sẽ ổn thôi.",
       "Bạn đã làm rất tốt ngày hôm nay.",
@@ -46,6 +55,11 @@ const TRANSLATIONS = {
     switchSignUp: "Don't have an account? Sign up",
     switchSignIn: "Already have an account? Sign in",
     anon: "Anonymous Student",
+    forgot: "Forgot password?",
+    resetSent: "Password reset email sent. Please check your inbox (and Spam).",
+    resetNeedEmail: "Enter your email above, then tap \"Forgot password?\" again.",
+    google: "Continue with Google",
+    or: "or",
     quotes: [
       "Everything will be okay.",
       "You did great today.",
@@ -65,6 +79,41 @@ export default function Auth() {
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [error, setError] = useState('');
+  const [info, setInfo] = useState('');
+  // Google popup sign-in works on the web. The Android/iOS app needs a native plugin, so it is hidden there.
+  const canUseGoogle = !Capacitor.isNativePlatform();
+
+  const handleForgotPassword = async () => {
+    setError('');
+    setInfo('');
+    if (!email.trim()) {
+      setError(t.resetNeedEmail);
+      return;
+    }
+    try {
+      auth.languageCode = lang;
+      await sendPasswordResetEmail(auth, email.trim());
+    } catch (err) {
+      // Same message either way, so the form does not reveal which emails have accounts.
+      console.error('Password reset error:', err);
+    }
+    setInfo(t.resetSent);
+  };
+
+  const handleGoogle = async () => {
+    setError('');
+    setLoading(true);
+    try {
+      // The profile document is created on first sign-in by App.tsx.
+      await signInWithPopup(auth, new GoogleAuthProvider());
+    } catch (err: any) {
+      if (err?.code !== 'auth/popup-closed-by-user') {
+        console.error('Google sign-in error:', err);
+        setError(t.genericError);
+      }
+      setLoading(false);
+    }
+  };
   const [loading, setLoading] = useState(false);
   const [isFocused, setIsFocused] = useState(false);
   const [quoteIndex, setQuoteIndex] = useState(0);
@@ -77,6 +126,7 @@ export default function Auth() {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
+    setInfo('');
     setLoading(true);
 
     try {
@@ -85,17 +135,14 @@ export default function Auth() {
       } else {
         const userCredential = await createUserWithEmailAndPassword(auth, email, password);
         const user = userCredential.user;
-        
-        // Create user document in Firestore
-        const targetRole = user.email === 'nganquyen90@gmail.com' ? 'admin' : 'client';
+
+        // Create user document in Firestore. The admin role is a custom claim
+        // (functions/scripts/set-admin.js), never something the app writes.
         await setDoc(doc(db, 'users', user.uid), {
           uid: user.uid,
           email: user.email,
-          name: name || t.anon,
-          role: targetRole,
+          name: (name || t.anon).slice(0, 80),
           createdAt: new Date().toISOString(),
-          waterLevel: 30,
-          growthStage: 1
         });
       }
     } catch (err: any) {
@@ -107,14 +154,14 @@ export default function Auth() {
       } else if (err.code === 'auth/weak-password') {
         setError(t.weakPassword);
       } else {
-        setError(err.message || t.genericError);
+        setError(t.genericError);
       }
       setLoading(false);
     }
   };
 
   return (
-    <div 
+    <div
       className="flex flex-col h-screen max-w-md mx-auto shadow-2xl overflow-hidden relative font-sans items-center justify-center p-6 pt-[max(env(safe-area-inset-top),1.5rem)] pb-[max(env(safe-area-inset-bottom),1.5rem)] transition-colors duration-1000 select-none"
       style={{ background: 'linear-gradient(135deg, #e0f7fa 0%, #f3e5f5 100%)' }}
     >
@@ -127,19 +174,19 @@ export default function Auth() {
           {lang === 'vi' ? 'VN' : 'EN'}
         </button>
       </div>
-      
-      <motion.div 
+
+      <motion.div
         initial={{ opacity: 0, y: 20 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.8, ease: "easeOut" }}
         className="w-full max-w-sm bg-white/60 backdrop-blur-xl p-8 rounded-3xl shadow-[0_8px_32px_rgba(0,0,0,0.04)] border border-white/50"
       >
         <div className="flex flex-col items-center mb-8 text-center">
-          <motion.div 
-            animate={{ 
+          <motion.div
+            animate={{
               scale: isFocused ? 1.1 : 1,
-              boxShadow: isFocused 
-                ? "0 0 30px rgba(74, 222, 128, 0.6)" 
+              boxShadow: isFocused
+                ? "0 0 30px rgba(74, 222, 128, 0.6)"
                 : "0 0 15px rgba(74, 222, 128, 0.2)"
             }}
             transition={{ duration: 0.5 }}
@@ -147,7 +194,7 @@ export default function Auth() {
           >
             <Leaf size={36} strokeWidth={1.5} />
           </motion.div>
-          
+
           <h1 className="text-2xl font-light text-slate-800 tracking-wide mb-2">
             {t.greeting}
           </h1>
@@ -157,13 +204,19 @@ export default function Auth() {
         </div>
 
         {error && (
-          <motion.div 
+          <motion.div
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto' }}
             className="mb-6 p-3 bg-red-50/80 backdrop-blur-sm border border-red-100 text-red-600 text-sm rounded-xl text-center font-light"
           >
             {error}
           </motion.div>
+        )}
+
+        {info && (
+          <div className="mb-6 p-3 bg-emerald-50/80 border border-emerald-100 text-emerald-700 text-sm rounded-xl text-center font-light">
+            {info}
+          </div>
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
@@ -183,7 +236,7 @@ export default function Auth() {
               />
             </div>
           )}
-          
+
           <div className="relative">
             <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
               <Mail size={18} className="text-slate-400" />
@@ -225,12 +278,37 @@ export default function Auth() {
           </button>
         </form>
 
+        {isLogin && (
+          <div className="mt-3 text-center">
+            <button type="button" onClick={handleForgotPassword} className="text-sm text-emerald-700 hover:underline font-light">
+              {t.forgot}
+            </button>
+          </div>
+        )}
+
+        {canUseGoogle && (
+          <>
+            <div className="flex items-center gap-3 my-5 text-xs text-slate-400">
+              <span className="flex-1 h-px bg-slate-200" />{t.or}<span className="flex-1 h-px bg-slate-200" />
+            </div>
+            <button
+              type="button"
+              onClick={handleGoogle}
+              disabled={loading}
+              className="w-full py-3.5 bg-white border border-slate-200 rounded-2xl text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors disabled:opacity-70"
+            >
+              {t.google}
+            </button>
+          </>
+        )}
+
         <div className="mt-6 text-center">
           <button
             type="button"
             onClick={() => {
               setIsLogin(!isLogin);
               setError('');
+              setInfo('');
             }}
             className="text-sm text-slate-500 hover:text-emerald-600 font-light transition-colors"
           >
@@ -240,7 +318,7 @@ export default function Auth() {
       </motion.div>
 
       {/* Micro-Healing Quote */}
-      <motion.div 
+      <motion.div
         initial={{ opacity: 0 }}
         animate={{ opacity: 0.7 }}
         transition={{ delay: 1, duration: 1.5 }}

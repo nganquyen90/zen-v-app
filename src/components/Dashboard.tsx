@@ -1,7 +1,15 @@
-import { Wind, Headphones, Leaf, Pause, Play, Sparkles, RefreshCw, Download, Music } from 'lucide-react';
+import { Wind, Headphones, Leaf, Pause, Play, Sparkles, RefreshCw, Download, Music, Moon } from 'lucide-react';
 import { useState, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useLanguage } from '../lib/LanguageContext';
+import { ambient, SoundId } from '../lib/ambient';
+import { markActiveDay } from '../lib/checkins';
+import type { Tab } from '../lib/CrisisContext';
+import Breathing from './Breathing';
+import CheckInCard from './CheckInCard';
+import Garden from './Garden';
+import StudyBreak from './StudyBreak';
+import SleepCorner from './SleepCorner';
 import { toPng } from 'html-to-image';
 import download from 'downloadjs';
 
@@ -89,15 +97,19 @@ const TRANSLATIONS = {
     greetingAfternoon: "Chào buổi chiều,",
     greetingEvening: "Chào buổi tối,",
     subtitle: "Hít một hơi thật sâu. Bạn đang làm rất tốt.",
-    resetTitle: "Thiết lập lại 30 giây",
-    resetDesc: "Bài tập thở nhanh",
+    resetTitle: "Thở 30 giây",
+    resetDesc: "Thở hộp 4-4-4-4, hai vòng",
+    sleepTitle: "Góc trước giờ ngủ",
+    sleepDesc: "Thở chậm 4-7-8 và âm thanh tự tắt",
+    timer: "Tự tắt sau",
+    off: "Không",
+    min: "phút",
     start: "Bắt đầu",
     inhale: "Hít vào",
     hold: "Giữ",
     exhale: "Thở ra",
     inspiration: "Cảm hứng mỗi ngày",
     soundscapes: "Âm thanh thư giãn",
-    audioError: "Không thể phát âm thanh. Trình duyệt của bạn có thể đang chặn hoặc file âm thanh không khả dụng.",
     sounds: {
       rain: "Mưa thư viện",
       ocean: "Sóng biển",
@@ -110,15 +122,19 @@ const TRANSLATIONS = {
     greetingAfternoon: "Good afternoon,",
     greetingEvening: "Good evening,",
     subtitle: "Take a deep breath. You're doing great.",
-    resetTitle: "30-Second Reset",
-    resetDesc: "Quick breathing exercise",
+    resetTitle: "30-Second Breathing",
+    resetDesc: "Box breathing 4-4-4-4, two rounds",
+    sleepTitle: "Bedtime corner",
+    sleepDesc: "Slow 4-7-8 breathing and a sound that turns itself off",
+    timer: "Turn off after",
+    off: "Off",
+    min: "min",
     start: "Start",
     inhale: "Inhale",
     hold: "Hold",
     exhale: "Exhale",
     inspiration: "Daily Inspiration",
     soundscapes: "Ambient Soundscapes",
-    audioError: "Unable to play audio. Your browser might be blocking it or the audio file is unavailable.",
     sounds: {
       rain: "Library Rain",
       ocean: "Ocean Waves",
@@ -128,29 +144,33 @@ const TRANSLATIONS = {
   }
 };
 
-const SOUNDSCAPES = [
-  { id: 'rain', icon: '🌧️', color: 'bg-slate-100', url: 'https://cdn.freesound.org/previews/709/709287_1661766-lq.mp3' },
-  { id: 'ocean', icon: '🌊', color: 'bg-softblue-50', url: 'https://cdn.freesound.org/previews/197/197714_7037-lq.mp3' },
-  { id: 'stream', icon: '💧', color: 'bg-gray-100', url: 'https://cdn.freesound.org/previews/744/744133_12768873-lq.mp3' },
-  { id: 'forest', icon: '🌲', color: 'bg-sage-50', url: 'https://cdn.freesound.org/previews/269/269570_5126800-lq.mp3' },
+// Generated on the device (src/lib/ambient.ts): no downloads, works offline.
+const SOUNDSCAPES: { id: SoundId; icon: string; color: string }[] = [
+  { id: 'rain', icon: '🌧️', color: 'bg-slate-100' },
+  { id: 'ocean', icon: '🌊', color: 'bg-softblue-50' },
+  { id: 'stream', icon: '💧', color: 'bg-gray-100' },
+  { id: 'forest', icon: '🌲', color: 'bg-sage-50' },
 ];
 
-export default function Dashboard({ onNavigate }: { onNavigate: (tab: any) => void }) {
+export default function Dashboard({ onNavigate, userName }: { onNavigate: (tab: Tab) => void; userName?: string }) {
   const { lang } = useLanguage();
   const t = TRANSLATIONS[lang];
-  
+
   const getGreeting = () => {
     const hour = new Date().getHours();
     if (hour < 12) return t.greetingMorning;
     if (hour < 18) return t.greetingAfternoon;
     return t.greetingEvening;
   };
-  
+
   const [isBreathing, setIsBreathing] = useState(false);
-  const [breathePhase, setBreathePhase] = useState<'inhale' | 'hold' | 'exhale'>('inhale');
-  
-  const [playingId, setPlayingId] = useState<string | null>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [showSleep, setShowSleep] = useState(false);
+  const [gardenKey, setGardenKey] = useState(0);
+  const [playingId, setPlayingId] = useState<SoundId | null>(ambient.playing);
+  const [timerChoice, setTimerChoice] = useState(0);
+  const [sleepEndsAt, setSleepEndsAt] = useState<number | null>(null);
+
+  useEffect(() => ambient.subscribe((p, e) => { setPlayingId(p); setSleepEndsAt(e); }), []);
   const [quoteIndex, setQuoteIndex] = useState(0);
   const [isExporting, setIsExporting] = useState(false);
   const exportRef = useRef<HTMLDivElement>(null);
@@ -173,9 +193,9 @@ export default function Dashboard({ onNavigate }: { onNavigate: (tab: any) => vo
       setIsExporting(true);
       // Small delay to ensure React has rendered the export component if it was hidden
       await new Promise(resolve => setTimeout(resolve, 100));
-      
-      const dataUrl = await toPng(exportRef.current, { 
-        quality: 0.95, 
+
+      const dataUrl = await toPng(exportRef.current, {
+        quality: 0.95,
         pixelRatio: 2,
         cacheBust: true,
       });
@@ -188,136 +208,80 @@ export default function Dashboard({ onNavigate }: { onNavigate: (tab: any) => vo
     }
   };
 
-  useEffect(() => {
-    return () => {
-      if (audioRef.current) {
-        audioRef.current.pause();
-      }
-    };
-  }, []);
-
-  const toggleSound = (id: string, url: string) => {
-    if (!audioRef.current) return;
-
-    if (playingId === id) {
-      audioRef.current.pause();
-      setPlayingId(null);
-    } else {
-      audioRef.current.src = url;
-      const playPromise = audioRef.current.play();
-      if (playPromise !== undefined) {
-        playPromise.catch(e => {
-          if (e.name === 'AbortError') {
-            // Expected when play is interrupted by pause
-            return;
-          }
-          console.error("Audio play failed", e);
-          setPlayingId(null);
-          alert(t.audioError);
-        });
-      }
-      setPlayingId(id);
-    }
-  };
-
-  const startBreathing = () => {
-    setIsBreathing(true);
-    // Simple 4-4-4 breathing cycle simulation
-    let cycle = 0;
-    const interval = setInterval(() => {
-      cycle++;
-      if (cycle % 3 === 1) setBreathePhase('hold');
-      else if (cycle % 3 === 2) setBreathePhase('exhale');
-      else setBreathePhase('inhale');
-
-      if (cycle >= 6) { // 2 full cycles for a quick 30s reset
-        clearInterval(interval);
-        setIsBreathing(false);
-      }
-    }, 4000);
+  const toggleSound = (id: SoundId) => {
+    if (ambient.playing !== id) markActiveDay('relax');
+    ambient.toggle(id);
   };
 
   return (
     <div className="p-6 space-y-8 pb-20">
-      {/* Hidden Audio Element for better mobile browser support */}
-      <audio ref={audioRef} loop preload="none" />
-
       {/* Welcome Section */}
       <section className="flex justify-between items-start">
         <div>
-          <h2 className="text-3xl font-serif text-sage-800 mb-1">{getGreeting()}</h2>
+          <h2 className="text-3xl font-serif text-sage-800 mb-1">{getGreeting()}{userName ? ` ${userName}` : ''}</h2>
           <p className="text-sage-600">{t.subtitle}</p>
         </div>
-        
+
         {/* Global Audio Controller */}
-        <button 
-          onClick={() => {
-            if (playingId) {
-              toggleSound(playingId, '');
-            } else {
-              // Play the first soundscape by default if none is playing
-              toggleSound(SOUNDSCAPES[0].id, SOUNDSCAPES[0].url);
-            }
-          }}
+        <button
+          onClick={() => toggleSound(playingId ?? SOUNDSCAPES[0].id)}
           className={`p-3 rounded-full transition-all duration-300 shadow-sm border ${playingId ? 'bg-sage-100 text-sage-700 border-sage-200 shadow-inner' : 'bg-white text-slate-400 border-slate-100 hover:bg-slate-50'}`}
-          title="Relaxation Audio"
+          aria-label={t.soundscapes}
         >
-          {playingId ? (
-            <div className="relative flex items-center justify-center w-6 h-6">
-              <span className="absolute w-full h-full rounded-full bg-sage-400 opacity-20 animate-ping"></span>
-              <div className="flex gap-0.5 items-end h-4">
-                <motion.div animate={{ height: ['4px', '14px', '4px'] }} transition={{ repeat: Infinity, duration: 0.8 }} className="w-1 bg-sage-600 rounded-full" />
-                <motion.div animate={{ height: ['8px', '6px', '8px'] }} transition={{ repeat: Infinity, duration: 0.8, delay: 0.2 }} className="w-1 bg-sage-600 rounded-full" />
-                <motion.div animate={{ height: ['4px', '12px', '4px'] }} transition={{ repeat: Infinity, duration: 0.8, delay: 0.4 }} className="w-1 bg-sage-600 rounded-full" />
-              </div>
-            </div>
-          ) : (
-            <Music size={24} />
-          )}
+          {playingId ? <Pause size={24} /> : <Music size={24} />}
         </button>
       </section>
 
-      {/* 30-Second Reset */}
-      <section className="bg-white rounded-3xl p-6 shadow-sm border border-sage-100 relative overflow-hidden">
-        <div className="relative z-10 flex justify-between items-center">
-          <div>
-            <h3 className="font-semibold text-sage-800 flex items-center gap-2">
-              <Wind size={18} className="text-softblue-500" />
-              {t.resetTitle}
-            </h3>
-            <p className="text-sm text-slate-500 mt-1">{t.resetDesc}</p>
-          </div>
-          {!isBreathing ? (
-            <button 
-              onClick={startBreathing}
-              className="relative bg-softblue-100 text-softblue-700 px-5 py-3 rounded-full text-sm font-medium hover:bg-softblue-200 transition-colors group"
-            >
-              <span className="absolute inset-0 rounded-full shadow-[0_0_15px_rgba(147,197,253,0.6)] animate-pulse"></span>
-              <span className="relative z-10">{t.start}</span>
-            </button>
-          ) : (
-            <span className="text-softblue-600 font-medium capitalize animate-pulse">
-              {t[breathePhase]}...
-            </span>
-          )}
-        </div>
+      {/* Daily check-in: the heart of the daily loop */}
+      <CheckInCard onNavigate={onNavigate} />
 
-        {/* Breathing Animation Background */}
-        <AnimatePresence>
-          {isBreathing && (
-            <motion.div 
-              initial={{ scale: 0.8, opacity: 0 }}
-              animate={{ 
-                scale: breathePhase === 'inhale' ? 1.5 : breathePhase === 'exhale' ? 0.8 : 1.5,
-                opacity: 0.1 
-              }}
-              transition={{ duration: 4, ease: "easeInOut" }}
-              className="absolute inset-0 bg-softblue-400 rounded-full blur-3xl z-0"
-              style={{ top: '50%', left: '50%', transform: 'translate(-50%, -50%)', width: '200px', height: '200px' }}
-            />
-          )}
-        </AnimatePresence>
+      {/* Habit garden */}
+      <button onClick={() => onNavigate('game')} className="w-full text-left bg-sage-50 rounded-3xl p-5 border border-sage-100">
+        <Garden compact refreshKey={gardenKey} />
+      </button>
+
+      {/* 30-second breathing */}
+      <section className="bg-white rounded-3xl p-6 shadow-sm border border-sage-100">
+        {!isBreathing ? (
+          <div className="flex justify-between items-center">
+            <div>
+              <h3 className="font-semibold text-sage-800 flex items-center gap-2">
+                <Wind size={18} className="text-softblue-500" />
+                {t.resetTitle}
+              </h3>
+              <p className="text-sm text-slate-500 mt-1">{t.resetDesc}</p>
+            </div>
+            <button
+              onClick={() => setIsBreathing(true)}
+              className="bg-softblue-100 text-softblue-700 px-5 py-3 rounded-full text-sm font-medium hover:bg-softblue-200 transition-colors"
+            >
+              {t.start}
+            </button>
+          </div>
+        ) : (
+          <Breathing
+            pattern="box"
+            rounds={2}
+            onDone={() => { markActiveDay('relax'); setIsBreathing(false); setGardenKey((k) => k + 1); }}
+            onStop={() => setIsBreathing(false)}
+          />
+        )}
       </section>
+
+      {/* Study 25 / break 5 */}
+      <StudyBreak />
+
+      {/* Bedtime corner */}
+      <button
+        onClick={() => setShowSleep(true)}
+        className="w-full flex items-center gap-4 p-5 rounded-3xl bg-gradient-to-r from-slate-800 to-indigo-900 text-white text-left"
+      >
+        <Moon size={28} className="text-indigo-300" />
+        <div>
+          <p className="font-semibold">{t.sleepTitle}</p>
+          <p className="text-xs text-indigo-200">{t.sleepDesc}</p>
+        </div>
+      </button>
 
       {/* Daily Inspiration */}
       <section className="bg-sage-100/50 rounded-3xl p-6 border border-sage-200/50 relative group">
@@ -329,14 +293,14 @@ export default function Dashboard({ onNavigate }: { onNavigate: (tab: any) => vo
             <div className="flex justify-between items-center mb-2">
               <h3 className="font-semibold text-sage-800 text-sm uppercase tracking-wider">{t.inspiration}</h3>
               <div className="flex gap-2">
-                <button 
+                <button
                   onClick={changeQuote}
                   className="p-2.5 text-sage-500 hover:text-sage-800 hover:bg-sage-200 rounded-full transition-colors"
                   aria-label="Change quote"
                 >
                   <RefreshCw size={16} />
                 </button>
-                <button 
+                <button
                   onClick={saveQuoteImage}
                   disabled={isExporting}
                   className="p-2.5 text-sage-500 hover:text-sage-800 hover:bg-sage-200 rounded-full transition-colors disabled:opacity-50"
@@ -372,9 +336,10 @@ export default function Dashboard({ onNavigate }: { onNavigate: (tab: any) => vo
           {SOUNDSCAPES.map((sound) => {
             const isPlaying = playingId === sound.id;
             return (
-              <button 
+              <button
                 key={sound.id}
-                onClick={() => toggleSound(sound.id, sound.url)}
+                onClick={() => toggleSound(sound.id)}
+                aria-pressed={isPlaying}
                 className={`relative p-4 rounded-2xl ${sound.color} border flex flex-col items-center justify-center gap-2 transition-all duration-300 ${
                   isPlaying ? 'border-sage-400 shadow-md scale-[1.02]' : 'border-black/5 hover:scale-[1.02]'
                 }`}
@@ -382,26 +347,43 @@ export default function Dashboard({ onNavigate }: { onNavigate: (tab: any) => vo
                 <div className="absolute top-3 right-3 text-slate-400">
                   {isPlaying ? <Pause size={16} className="text-sage-600" /> : <Play size={16} />}
                 </div>
-                <span className="text-3xl">{sound.icon}</span>
+                <span className="text-3xl" aria-hidden>{sound.icon}</span>
                 <span className={`text-xs font-medium ${isPlaying ? 'text-sage-700' : 'text-slate-600'}`}>
-                  {t.sounds[sound.id as keyof typeof t.sounds]}
+                  {t.sounds[sound.id]}
                 </span>
-                {isPlaying && (
-                  <div className="absolute bottom-3 flex gap-1 items-end h-3">
-                    <motion.div animate={{ height: ['4px', '12px', '4px'] }} transition={{ repeat: Infinity, duration: 0.8 }} className="w-1 bg-sage-400 rounded-full" />
-                    <motion.div animate={{ height: ['8px', '4px', '8px'] }} transition={{ repeat: Infinity, duration: 0.8 }} className="w-1 bg-sage-400 rounded-full" />
-                    <motion.div animate={{ height: ['4px', '10px', '4px'] }} transition={{ repeat: Infinity, duration: 0.8 }} className="w-1 bg-sage-400 rounded-full" />
-                  </div>
-                )}
               </button>
             );
           })}
         </div>
+        {playingId && (
+          <div className="mt-4">
+            <p className="text-xs text-slate-500 mb-2">{t.timer}</p>
+            <div className="flex gap-2">
+              {[0, 15, 30, 60].map((m) => {
+                const active = (sleepEndsAt ? timerChoice : 0) === m;
+                return (
+                  <button
+                    key={m}
+                    onClick={() => { setTimerChoice(m); ambient.setSleepTimer(m); }}
+                    aria-pressed={active}
+                    className={`flex-1 py-2 rounded-full text-xs ${active ? 'bg-sage-600 text-white' : 'bg-white border border-slate-200 text-slate-600'}`}
+                  >
+                    {m === 0 ? t.off : `${m} ${t.min}`}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </section>
+
+      <AnimatePresence>
+        {showSleep && <SleepCorner onClose={() => { setShowSleep(false); setGardenKey((k) => k + 1); }} />}
+      </AnimatePresence>
 
       {/* Hidden Export Component for Instagram/Story format (1080x1920) */}
       <div className="fixed left-[200vw] top-0 pointer-events-none">
-        <div 
+        <div
           ref={exportRef}
           className="w-[1080px] h-[1920px] flex flex-col items-center justify-center p-24 text-center relative overflow-hidden"
           style={{
@@ -411,14 +393,14 @@ export default function Dashboard({ onNavigate }: { onNavigate: (tab: any) => vo
           {/* Decorative background elements */}
           <div className="absolute top-[-10%] left-[-10%] w-[600px] h-[600px] rounded-full bg-white/40 blur-3xl"></div>
           <div className="absolute bottom-[-10%] right-[-10%] w-[800px] h-[800px] rounded-full bg-sage-200/50 blur-3xl"></div>
-          
+
           <div className="absolute top-24 left-24 flex items-center gap-4 z-10">
             <div className="bg-sage-800 p-4 rounded-2xl">
               <Leaf className="text-white w-12 h-12" />
             </div>
             <span className="text-5xl font-serif text-sage-800 font-bold tracking-tight">Zen-V</span>
           </div>
-          
+
           <div className="relative z-10 flex flex-col items-center max-w-[800px]">
             <Sparkles className="text-sage-400 w-32 h-32 mb-16 opacity-60" />
             <p className="text-7xl font-serif text-sage-800 leading-[1.4] mb-16">
