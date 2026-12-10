@@ -1,11 +1,8 @@
 import { useState, useRef, useEffect } from 'react';
 import { Send, Bot, User } from 'lucide-react';
 import { motion } from 'motion/react';
-import { GoogleGenAI } from '@google/genai';
 import { useLanguage } from '../lib/LanguageContext';
-import { auth } from '../firebase';
-
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+import { api, errorCode, getUsage } from '../lib/api';
 
 const TRANSLATIONS = {
   vi: {
@@ -14,11 +11,6 @@ const TRANSLATIONS = {
     limitReached: "Bạn đã hết 20 lượt trò chuyện hôm nay. Hãy nghỉ ngơi và quay lại vào ngày mai nhé, mình luôn ở đây đợi bạn.",
     placeholder: "Chia sẻ suy nghĩ của bạn...",
     placeholderDisabled: "Đã hết lượt chat hôm nay...",
-    systemPrompt: `Bạn là Zen-V, một trợ lý AI đồng cảm, nhẹ nhàng dành cho học sinh/sinh viên.
-    Hãy trả lời ngắn gọn (1-3 câu), mang tính hỗ trợ và không phán xét.
-    Nếu người dùng có vẻ căng thẳng, hãy đề xuất một bài tập thở nhanh hoặc nghỉ ngơi ngắn.
-    Không sử dụng định dạng markdown như in đậm hoặc danh sách, hãy giữ cho cuộc trò chuyện tự nhiên.
-    Ngôn ngữ trả lời: Tiếng Việt.`
   },
   en: {
     greeting: "Hi there. I'm here to listen. How are you feeling right now?",
@@ -26,11 +18,6 @@ const TRANSLATIONS = {
     limitReached: "You've reached your 20 messages limit for today. Please rest and come back tomorrow, I'll be here waiting for you.",
     placeholder: "Share what's on your mind...",
     placeholderDisabled: "Daily limit reached...",
-    systemPrompt: `You are Zen-V, an empathetic, gentle AI companion for students.
-    Keep responses short (1-3 sentences), supportive, and non-judgmental.
-    If the user seems stressed, suggest a quick breathing exercise or a short break.
-    Do not use markdown formatting like bolding or lists, keep it conversational.
-    Language: English.`
   }
 };
 
@@ -38,6 +25,8 @@ type Message = {
   id: string;
   role: 'user' | 'model';
   text: string;
+  /** Shown in the UI only, never sent to the AI as history (greeting, errors). */
+  local?: boolean;
 };
 
 const DAILY_LIMIT = 20;
@@ -51,6 +40,7 @@ export default function Companion() {
       id: '1',
       role: 'model',
       text: t.greeting,
+      local: true,
     },
   ]);
   const [input, setInput] = useState('');
@@ -72,28 +62,9 @@ export default function Companion() {
   }, [messages]);
 
   useEffect(() => {
-    const fetchUsage = () => {
-      const userId = auth.currentUser?.uid || 'anonymous';
-      const today = new Date().toISOString().split('T')[0];
-      const storageKey = `zenv_chat_usage_${userId}`;
-      const usage = JSON.parse(localStorage.getItem(storageKey) || '{}');
-      if (usage.date === today) {
-        setUsageCount(usage.count || 0);
-      } else {
-        setUsageCount(0);
-      }
-    };
-    fetchUsage();
+    // The real limit is enforced by the server; this is only for display.
+    getUsage('chat').then(setUsageCount).catch((err) => console.error('Failed to load usage', err));
   }, []);
-
-  const incrementUsage = () => {
-    const userId = auth.currentUser?.uid || 'anonymous';
-    const today = new Date().toISOString().split('T')[0];
-    const storageKey = `zenv_chat_usage_${userId}`;
-    const newCount = usageCount + 1;
-    localStorage.setItem(storageKey, JSON.stringify({ date: today, count: newCount }));
-    setUsageCount(newCount);
-  };
 
   const handleSend = async (textToSend?: string) => {
     const messageText = textToSend || input;
@@ -103,7 +74,8 @@ export default function Companion() {
       setMessages((prev) => [...prev, {
         id: Date.now().toString(),
         role: 'model',
-        text: t.limitReached
+        text: t.limitReached,
+        local: true,
       }]);
       return;
     }
@@ -112,37 +84,29 @@ export default function Companion() {
     setMessages((prev) => [...prev, userMessage]);
     if (!textToSend) setInput('');
     setIsLoading(true);
-    incrementUsage();
 
     try {
-      // Build chat history for context
-      const history = messages.map(m => `${m.role === 'user' ? 'User' : 'AI'}: ${m.text}`).join('\n');
-      const prompt = `
-        ${t.systemPrompt}
-        
-        Conversation history:
-        ${history}
-        User: ${messageText}
-        AI:
-      `;
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.1-flash-lite-preview',
-        contents: prompt,
-      });
+      const history = messages
+        .filter((m) => !m.local)
+        .map(({ role, text }) => ({ role, text }));
+      const res = await api.companionChat({ message: messageText, history, lang: lang as 'vi' | 'en' });
+      setUsageCount(res.used);
 
       const aiMessage: Message = {
         id: (Date.now() + 1).toString(),
         role: 'model',
-        text: response.text || "I'm here for you.",
+        text: res.text || (lang === 'vi' ? 'Mình luôn ở đây với bạn.' : "I'm here for you."),
       };
       setMessages((prev) => [...prev, aiMessage]);
     } catch (error) {
       console.error("Failed to generate response:", error);
+      const limited = errorCode(error) === 'resource-exhausted';
+      if (limited) setUsageCount(DAILY_LIMIT);
       setMessages((prev) => [...prev, {
         id: Date.now().toString(),
         role: 'model',
-        text: t.error
+        text: limited ? t.limitReached : t.error,
+        local: true,
       }]);
     } finally {
       setIsLoading(false);

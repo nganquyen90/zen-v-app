@@ -9,9 +9,10 @@ import { cn } from './lib/utils';
 import { AnimatePresence, motion } from 'motion/react';
 import { auth, db } from './firebase';
 import { onAuthStateChanged, signOut, User } from 'firebase/auth';
-import { doc, getDoc, updateDoc, setDoc, deleteDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { useLanguage } from './lib/LanguageContext';
 import { handleFirestoreError, OperationType } from './lib/firestoreErrors';
+import { api, errorCode } from './lib/api';
 
 // Placeholder components for tabs
 import Dashboard from './components/Dashboard';
@@ -32,7 +33,13 @@ const TRANSLATIONS = {
     crisisAlert: "Nút Khẩn Cấp: Đang kết nối với bộ phận hỗ trợ...",
     emergencyNumber: "Số điện thoại khẩn cấp",
     emergencyNumberPlaceholder: "Nhập số điện thoại...",
-    emergencyNotSet: "Bạn chưa cài đặt số điện thoại khẩn cấp. Vui lòng cài đặt trong phần Cài đặt.",
+    emergencyNotSet: "Bạn chưa cài số người thân. Bạn vẫn có thể gọi ngay các số hỗ trợ dưới đây.",
+    emergencyTitle: "Bạn cần hỗ trợ ngay?",
+    callContact: "Gọi người thân",
+    call115: "Gọi 115 – Cấp cứu y tế",
+    call111: "Gọi 111 – Tổng đài bảo vệ trẻ em",
+    setContact: "Cài số người thân",
+    invalidNumber: "Số điện thoại không hợp lệ.",
     save: "Lưu",
     signOut: "Đăng xuất",
     settings: "Cài đặt",
@@ -53,7 +60,13 @@ const TRANSLATIONS = {
     crisisAlert: "Crisis Button: Connecting to emergency support...",
     emergencyNumber: "Emergency Contact Number",
     emergencyNumberPlaceholder: "Enter phone number...",
-    emergencyNotSet: "You haven't set an emergency contact number. Please set it in Settings.",
+    emergencyNotSet: "You haven't set a trusted contact yet. You can still call these support lines right now.",
+    emergencyTitle: "Need help right now?",
+    callContact: "Call my trusted contact",
+    call115: "Call 115 – Medical emergency (Vietnam)",
+    call111: "Call 111 – Child protection hotline (Vietnam)",
+    setContact: "Set trusted contact",
+    invalidNumber: "Invalid phone number.",
     save: "Save",
     signOut: "Sign Out",
     settings: "Settings",
@@ -77,6 +90,8 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showCrisis, setShowCrisis] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
   const [tempEmergencyNumber, setTempEmergencyNumber] = useState('');
   const [isSavingEmergency, setIsSavingEmergency] = useState(false);
   const [asyncError, setAsyncError] = useState<Error | null>(null);
@@ -98,27 +113,19 @@ export default function App() {
       setUser(currentUser);
       if (currentUser) {
         try {
-          const userDoc = await getDoc(doc(db, 'users', currentUser.uid));
-          const isAdminEmail = currentUser.email === 'nganquyen90@gmail.com';
-          const targetRole = isAdminEmail ? 'admin' : 'client';
+          // Admin comes from a custom claim set by functions/scripts/set-admin.js.
+          const token = await currentUser.getIdTokenResult();
+          setIsAdmin(token.claims.admin === true);
 
+          const userDoc = await getDoc(doc(db, 'users', currentUser.uid));
           if (userDoc.exists()) {
-            const data = userDoc.data();
-            if (isAdminEmail && data.role !== 'admin') {
-              // Auto-upgrade this specific email to admin
-              await setDoc(doc(db, 'users', currentUser.uid), { role: 'admin' }, { merge: true });
-              setUserData({ ...data, role: 'admin' });
-            } else {
-              setUserData(data);
-            }
+            setUserData(userDoc.data());
           } else {
             // User document doesn't exist yet (might have failed during registration)
-            // Let's create it now
             const newUserData = {
               uid: currentUser.uid,
               email: currentUser.email,
-              name: currentUser.displayName || t.tabs.home, // Fallback name
-              role: targetRole,
+              name: (currentUser.displayName || 'Zen-V').slice(0, 80),
               createdAt: new Date().toISOString(),
               waterLevel: 30,
               growthStage: 1,
@@ -142,6 +149,7 @@ export default function App() {
         }
       } else {
         setUserData(null);
+        setIsAdmin(false);
       }
       setLoading(false);
     });
@@ -150,25 +158,22 @@ export default function App() {
 
   useEffect(() => {
     if (!user) return;
-    
-    const updateActivity = async () => {
-      try {
-        await setDoc(doc(db, 'users', user.uid), {
-          lastActive: Date.now()
-        }, { merge: true });
-      } catch (err) {
-        console.error("Error updating activity:", err);
-        try {
-          handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
-        } catch (formattedErr) {
-          setAsyncError(formattedErr as Error);
-        }
-      }
+
+    // "Online" heartbeat: every 5 minutes, and only while the app is visible,
+    // to keep Firestore writes (and cost) low. Failures are not worth crashing the app.
+    const updateActivity = () => {
+      if (document.visibilityState !== 'visible') return;
+      setDoc(doc(db, 'users', user.uid), { lastActive: Date.now() }, { merge: true })
+        .catch((err) => console.error("Error updating activity:", err));
     };
 
     updateActivity();
-    const interval = setInterval(updateActivity, 60000); // Update every minute
-    return () => clearInterval(interval);
+    const interval = setInterval(updateActivity, 5 * 60 * 1000);
+    document.addEventListener('visibilitychange', updateActivity);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', updateActivity);
+    };
   }, [user]);
 
   const handleSignOut = () => {
@@ -178,10 +183,15 @@ export default function App() {
 
   const handleSaveEmergencyNumber = async () => {
     if (!user) return;
+    const number = tempEmergencyNumber.trim();
+    if (!/^[0-9+ ()-]{0,20}$/.test(number)) {
+      alert(t.invalidNumber);
+      return;
+    }
     setIsSavingEmergency(true);
     try {
-      await setDoc(doc(db, 'users', user.uid), { emergencyNumber: tempEmergencyNumber }, { merge: true });
-      setUserData({ ...userData, emergencyNumber: tempEmergencyNumber });
+      await setDoc(doc(db, 'users', user.uid), { emergencyNumber: number }, { merge: true });
+      setUserData({ ...userData, emergencyNumber: number });
       // Optional: show a success toast or just close settings
       setShowSettings(false);
     } catch (err) {
@@ -193,37 +203,31 @@ export default function App() {
   };
 
   const handleDeleteAccount = async () => {
-    if (window.confirm(t.deleteAccountConfirm)) {
-      try {
-        if (user) {
-          try {
-            await deleteDoc(doc(db, 'users', user.uid));
-          } catch (e) {
-            console.error("Error deleting user document:", e);
-          }
-          await user.delete();
-          setShowSettings(false);
-        }
-      } catch (error: any) {
-        if (error.code === 'auth/requires-recent-login') {
-          alert(lang === 'vi' ? 'Vui lòng đăng nhập lại để thực hiện hành động này.' : 'Please sign in again to perform this action.');
-          handleSignOut();
-        } else {
-          console.error("Error deleting account:", error);
-          alert(lang === 'vi' ? 'Đã xảy ra lỗi khi xóa tài khoản.' : 'An error occurred while deleting the account.');
-        }
+    if (!user || !window.confirm(t.deleteAccountConfirm)) return;
+    try {
+      // The server deletes the profile, the user's fireflies, usage data and the Auth account together.
+      await api.deleteAccount();
+      setShowSettings(false);
+      await signOut(auth);
+    } catch (error) {
+      if (errorCode(error) === 'failed-precondition') {
+        alert(lang === 'vi' ? 'Vui lòng đăng nhập lại để thực hiện hành động này.' : 'Please sign in again to perform this action.');
+        handleSignOut();
+      } else {
+        console.error("Error deleting account:", error);
+        alert(lang === 'vi' ? 'Đã xảy ra lỗi khi xóa tài khoản.' : 'An error occurred while deleting the account.');
       }
     }
   };
 
-  const tabs = [
+  const tabs: { id: Tab; label: string; icon: typeof Home }[] = [
     { id: 'home', label: t.tabs.home, icon: Home },
     { id: 'companion', label: t.tabs.companion, icon: MessageCircleHeart },
     { id: 'journal', label: t.tabs.journal, icon: BookHeart },
     { id: 'game', label: t.tabs.game, icon: Sprout },
     { id: 'circles', label: t.tabs.circles, icon: UsersRound },
-    ...(userData?.role === 'admin' ? [{ id: 'admin', label: 'Admin', icon: ShieldAlert }] : []),
-  ] as const;
+    ...(isAdmin ? [{ id: 'admin' as const, label: 'Admin', icon: ShieldAlert }] : []),
+  ];
 
   if (loading) {
     return (
@@ -287,14 +291,7 @@ export default function App() {
           <button 
             className="p-3 rounded-full bg-red-50 text-red-500 hover:bg-red-100 transition-colors"
             title={t.crisis}
-            onClick={() => {
-              if (userData?.emergencyNumber) {
-                window.location.href = `tel:${userData.emergencyNumber}`;
-              } else {
-                alert(t.emergencyNotSet);
-                setShowSettings(true);
-              }
-            }}
+            onClick={() => setShowCrisis(true)}
           >
             <PhoneCall size={20} />
           </button>
@@ -329,7 +326,7 @@ export default function App() {
             {activeTab === 'journal' && <Journal />}
             {activeTab === 'game' && <Game />}
             {activeTab === 'circles' && <Circles />}
-            {activeTab === 'admin' && userData?.role === 'admin' && <AdminPanel />}
+            {activeTab === 'admin' && isAdmin && <AdminPanel />}
           </motion.div>
         </AnimatePresence>
       </main>
@@ -364,6 +361,65 @@ export default function App() {
           })}
         </ul>
       </nav>
+
+      {/* Crisis Modal: always offers hotlines, even without a saved contact */}
+      <AnimatePresence>
+        {showCrisis && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="absolute inset-0 z-50 flex items-end sm:items-center justify-center bg-black/40 backdrop-blur-sm"
+            onClick={() => setShowCrisis(false)}
+          >
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              transition={{ type: 'spring', damping: 25, stiffness: 300 }}
+              className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-6 shadow-2xl"
+              onClick={e => e.stopPropagation()}
+            >
+              <div className="flex justify-between items-center mb-4">
+                <h2 className="text-xl font-semibold text-red-600">{t.emergencyTitle}</h2>
+                <button
+                  onClick={() => setShowCrisis(false)}
+                  className="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-full transition-colors"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+              {!userData?.emergencyNumber && (
+                <p className="text-sm text-slate-600 mb-4">{t.emergencyNotSet}</p>
+              )}
+              <div className="space-y-3">
+                {userData?.emergencyNumber && (
+                  <a href={`tel:${userData.emergencyNumber}`} className="flex items-center gap-3 w-full p-4 rounded-2xl bg-red-500 text-white font-medium hover:bg-red-600 transition-colors">
+                    <PhoneCall size={20} />
+                    {t.callContact}
+                  </a>
+                )}
+                <a href="tel:115" className="flex items-center gap-3 w-full p-4 rounded-2xl bg-red-50 text-red-700 font-medium hover:bg-red-100 transition-colors">
+                  <PhoneCall size={20} />
+                  {t.call115}
+                </a>
+                <a href="tel:111" className="flex items-center gap-3 w-full p-4 rounded-2xl bg-red-50 text-red-700 font-medium hover:bg-red-100 transition-colors">
+                  <PhoneCall size={20} />
+                  {t.call111}
+                </a>
+                {!userData?.emergencyNumber && (
+                  <button
+                    onClick={() => { setShowCrisis(false); setShowSettings(true); }}
+                    className="w-full p-4 rounded-2xl bg-slate-50 text-slate-700 font-medium hover:bg-slate-100 transition-colors"
+                  >
+                    {t.setContact}
+                  </button>
+                )}
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Settings Modal */}
       <AnimatePresence>

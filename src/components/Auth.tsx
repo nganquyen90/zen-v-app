@@ -86,13 +86,12 @@ export default function Auth() {
         const userCredential = await createUserWithEmailAndPassword(auth, email, password);
         const user = userCredential.user;
         
-        // Create user document in Firestore
-        const targetRole = user.email === 'nganquyen90@gmail.com' ? 'admin' : 'client';
+        // Create user document in Firestore. The admin role is a custom claim
+        // (functions/scripts/set-admin.js), never something the app writes.
         await setDoc(doc(db, 'users', user.uid), {
           uid: user.uid,
           email: user.email,
-          name: name || t.anon,
-          role: targetRole,
+          name: (name || t.anon).slice(0, 80),
           createdAt: new Date().toISOString(),
           waterLevel: 30,
           growthStage: 1

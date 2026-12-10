@@ -1,9 +1,12 @@
 import { useState, useEffect, useRef } from 'react';
 import { useLanguage } from '../lib/LanguageContext';
-import { GoogleGenAI } from '@google/genai';
 import { Loader2, Download, History, Edit3, Sparkles, Search } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import html2canvas from 'html2canvas';
+import { toPng } from 'html-to-image';
+import { api } from '../lib/api';
+import { auth } from '../firebase';
+
+const LEGACY_JOURNAL_KEY = 'zenv_journal_entries';
 
 const getTagColor = (tag: string, isSelected: boolean = false) => {
   const lowerTag = tag.toLowerCase();
@@ -42,7 +45,6 @@ const getHistoryTagColor = (tag: string) => {
   return 'bg-sage-50 text-sage-600 border-sage-100';
 };
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
 const TRANSLATIONS = {
   vi: {
@@ -115,9 +117,18 @@ export default function Journal() {
   const [isSaving, setIsSaving] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [entries, setEntries] = useState<JournalEntry[]>([]);
+  // One journal per account, so people sharing a device do not see each other's entries.
+  const storageKey = `zenv_journal_entries_${auth.currentUser?.uid ?? 'anonymous'}`;
 
   useEffect(() => {
-    const saved = localStorage.getItem('zenv_journal_entries');
+    // One-time migration from the old shared key: it goes to the first account that opens the journal.
+    const legacy = localStorage.getItem(LEGACY_JOURNAL_KEY);
+    if (legacy && !localStorage.getItem(storageKey)) {
+      localStorage.setItem(storageKey, legacy);
+    }
+    localStorage.removeItem(LEGACY_JOURNAL_KEY);
+
+    const saved = localStorage.getItem(storageKey);
     if (saved) {
       try {
         setEntries(JSON.parse(saved));
@@ -125,7 +136,7 @@ export default function Journal() {
         console.error("Failed to parse journal entries", e);
       }
     }
-  }, []);
+  }, [storageKey]);
 
   const toggleTag = (tag: string) => {
     setSelectedTags(prev => 
@@ -138,38 +149,16 @@ export default function Journal() {
 
     setIsSaving(true);
     try {
-      const prompt = `
-        Bạn là một chuyên gia tâm lý học đường thấu cảm tích hợp trong ứng dụng Zen-V. Nhiệm vụ của bạn là lắng nghe, phân tích và phản hồi các bản ghi nhật ký của học sinh, sinh viên.
-        
-        INPUT DATA:
-        {
-          "mood": "${selectedMood}",
-          "tags": ${JSON.stringify(selectedTags)},
-          "note": "${note}",
-          "language": "${lang}"
-        }
-        
-        PHẢN HỒI (AI REFLECTION) RULES:
-        1. Ngôn ngữ: Luôn phản hồi bằng ngôn ngữ người dùng đã chọn (${lang}).
-        2. Độ dài: Tối đa 2-3 câu ngắn gọn. Tránh dài dòng gây mệt mỏi.
-        3. Cấu trúc phản hồi:
-           - Câu 1: Công nhận cảm xúc (Validation).
-           - Câu 2: Đưa ra một góc nhìn tích cực hoặc một gợi ý nhỏ (Reframing/Small Action).
-        4. Tone of Voice: Nhẹ nhàng, không phán xét, không dùng từ ngữ quá chuyên môn y khoa. Sử dụng các đại từ thân thiện (Mình - Bạn / I - You).
-        
-        BIỆN PHÁP AN TOÀN (SAFETY):
-        Nếu nội dung ghi chú có dấu hiệu tự hại hoặc trầm cảm nặng, hãy ưu tiên phản hồi: "Mình luôn ở đây lắng nghe, nhưng bạn hãy cân nhắc chia sẻ thêm với người thân hoặc chuyên gia tư vấn để được hỗ trợ tốt nhất nhé. Bạn không cô đơn đâu." (hoặc tiếng Anh tương đương).
-        
-        OUTPUT FORMAT:
-        Trả về một đoạn text thuần túy (Plain text). Không dùng markdown.
-      `;
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-3-flash-preview',
-        contents: prompt,
-      });
-
-      const reflection = response.text || (lang === 'vi' ? 'Mình luôn ở đây lắng nghe bạn.' : 'I am always here to listen to you.');
+      const fallback = lang === "vi" ? "Mình luôn ở đây lắng nghe bạn." : "I am always here to listen to you.";
+      let reflection = fallback;
+      try {
+        // The prompt lives on the server; the note is sent as data, not pasted into the prompt.
+        const res = await api.journalReflect({ mood: selectedMood, tags: selectedTags, note: note.trim(), lang: lang as "vi" | "en" });
+        reflection = res.text || fallback;
+      } catch (err) {
+        // Keep the user's entry even when the AI is unavailable or the daily limit is reached.
+        console.error("Error generating reflection:", err);
+      }
 
       const newEntry: JournalEntry = {
         id: Date.now().toString(),
@@ -182,7 +171,7 @@ export default function Journal() {
 
       const updatedEntries = [newEntry, ...entries];
       setEntries(updatedEntries);
-      localStorage.setItem('zenv_journal_entries', JSON.stringify(updatedEntries));
+      localStorage.setItem(storageKey, JSON.stringify(updatedEntries));
       
       // Reset form
       setSelectedMood(null);
@@ -228,20 +217,13 @@ export default function Journal() {
     if (!element) return;
     
     try {
-      // Hide download button temporarily
-      const btn = element.querySelector('.download-btn') as HTMLElement;
-      if (btn) btn.style.display = 'none';
-      
-      const canvas = await html2canvas(element, {
-        scale: 2,
+      const image = await toPng(element, {
+        pixelRatio: 2,
         backgroundColor: '#f8fafc', // slate-50
-        logging: false,
-        useCORS: true
+        // Leave the download button out of the picture.
+        filter: (node) => !(node instanceof HTMLElement && node.classList.contains('download-btn')),
       });
-      
-      if (btn) btn.style.display = 'flex';
-      
-      const image = canvas.toDataURL("image/png");
+
       const link = document.createElement('a');
       link.href = image;
       link.download = `zen-v-journal-${id}.png`;

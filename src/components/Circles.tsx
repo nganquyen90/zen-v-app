@@ -2,12 +2,9 @@ import { useState, useEffect, useMemo, useRef } from 'react';
 import { Send, Sparkles, X, Loader2, Info } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useLanguage } from '../lib/LanguageContext';
-import { GoogleGenAI } from '@google/genai';
-import { collection, addDoc, getDocs, query, orderBy, limit, doc, updateDoc, onSnapshot } from 'firebase/firestore';
-import { db, auth } from '../firebase';
-import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
-
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+import { collection, query, orderBy, limit, onSnapshot } from 'firebase/firestore';
+import { db } from '../firebase';
+import { api, errorCode, getUsage } from '../lib/api';
 
 const TRANSLATIONS = {
   vi: {
@@ -50,7 +47,6 @@ interface FireflyData {
   aiReply_vi?: string;
   aiReply_en?: string;
   energy?: number;
-  dailyEnergy?: Record<string, { date: string, count: number }>;
   x: number;
   y: number;
   delay: number;
@@ -75,28 +71,9 @@ export default function Circles() {
   const lastTapRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
-    const fetchUsage = () => {
-      const userId = auth.currentUser?.uid || 'anonymous';
-      const today = new Date().toISOString().split('T')[0];
-      const storageKey = `zenv_firefly_usage_${userId}`;
-      const usage = JSON.parse(localStorage.getItem(storageKey) || '{}');
-      if (usage.date === today) {
-        setUsageCount(usage.count || 0);
-      } else {
-        setUsageCount(0);
-      }
-    };
-    fetchUsage();
+    // The real limit is enforced by the server; this is only for display.
+    getUsage('firefly').then(setUsageCount).catch((err) => console.error('Failed to load usage', err));
   }, []);
-
-  const incrementUsage = () => {
-    const userId = auth.currentUser?.uid || 'anonymous';
-    const today = new Date().toISOString().split('T')[0];
-    const storageKey = `zenv_firefly_usage_${userId}`;
-    const newCount = usageCount + 1;
-    localStorage.setItem(storageKey, JSON.stringify({ date: today, count: newCount }));
-    setUsageCount(newCount);
-  };
 
   const playDingSound = () => {
     try {
@@ -124,22 +101,6 @@ export default function Circles() {
   const handleDoubleClick = async (e: React.MouseEvent, firefly: FireflyData) => {
     e.stopPropagation();
     
-    const userId = auth.currentUser?.uid || 'anonymous';
-    const today = new Date().toISOString().split('T')[0];
-    
-    const currentDaily = firefly.dailyEnergy?.[userId] || { date: today, count: 0 };
-    
-    // Reset count if it's a new day
-    if (currentDaily.date !== today) {
-      currentDaily.date = today;
-      currentDaily.count = 0;
-    }
-    
-    if (currentDaily.count >= 5) {
-      // Limit reached for today
-      return;
-    }
-
     // Trigger pulse effect and sound
     setPulsingFireflyId(firefly.id);
     playDingSound();
@@ -147,33 +108,16 @@ export default function Circles() {
       setPulsingFireflyId(null);
     }, 500);
 
-    // Optimistic update
-    const newEnergy = (firefly.energy || 0) + 1;
-    currentDaily.count += 1;
-    
-    setFireflies(prev => prev.map(f => {
-      if (f.id === firefly.id) {
-        return {
-          ...f,
-          energy: newEnergy,
-          dailyEnergy: {
-            ...f.dailyEnergy,
-            [userId]: currentDaily
-          }
-        };
-      }
-      return f;
-    }));
+    // Optimistic update; the server enforces the 5-taps-per-day limit.
+    const previousEnergy = firefly.energy || 0;
+    setFireflies(prev => prev.map(f => f.id === firefly.id ? { ...f, energy: previousEnergy + 1 } : f));
 
-    // Update Firestore
     try {
-      const fireflyRef = doc(db, 'fireflies', firefly.id);
-      await updateDoc(fireflyRef, {
-        energy: newEnergy,
-        [`dailyEnergy.${userId}`]: currentDaily
-      });
+      const res = await api.energizeFirefly({ id: firefly.id });
+      setFireflies(prev => prev.map(f => f.id === firefly.id ? { ...f, energy: res.energy } : f));
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `fireflies/${firefly.id}`);
+      console.error("Error energizing firefly:", err);
+      setFireflies(prev => prev.map(f => f.id === firefly.id ? { ...f, energy: previousEnergy } : f));
     }
   };
 
@@ -245,9 +189,7 @@ export default function Circles() {
       setIsLoading(false);
     }, (err) => {
       console.error("Error fetching fireflies:", err);
-      try {
-        handleFirestoreError(err, OperationType.LIST, 'fireflies');
-      } catch (e) {}
+      setError(t.fetchError);
       setIsLoading(false);
     });
 
@@ -266,77 +208,26 @@ export default function Circles() {
     setError('');
 
     try {
-      const prompt = `
-        Bạn là "Người gác vườn" và "Đom đóm thông thái" của một cộng đồng học sinh.
-        Nhiệm vụ của bạn là kiểm duyệt, dịch và phản hồi thông điệp của người dùng.
-
-        INPUT:
-        {
-          "message": "${input}",
-          "language": "${lang}"
-        }
-
-        YÊU CẦU:
-        1. Kiểm duyệt (Moderation): Nếu thông điệp chứa từ ngữ nhạy cảm, công kích, bạo lực ngôn từ hoặc tiêu cực nặng, hãy từ chối.
-        2. Dịch (Translation): Dịch thông điệp sang ngôn ngữ còn lại (vi -> en, en -> vi).
-        3. Phân tích cảm xúc (Emotion): Nếu thông điệp quá buồn, cô đơn, áp lực, hãy đánh dấu isSad = true.
-        4. Phản hồi (Supportive AI): Nếu isSad = true, hãy viết một lời động viên an ủi ngắn gọn (1-2 câu) đóng vai "Đom đóm thông thái" bằng cả tiếng Việt và tiếng Anh.
-
-        OUTPUT FORMAT (Chỉ trả về JSON hợp lệ, không có markdown, không có text thừa):
-        {
-          "isApproved": boolean,
-          "rejectionReason": "Lý do từ chối và gợi ý viết lại tích cực hơn (bằng ngôn ngữ của người dùng). Rỗng nếu isApproved = true",
-          "text_vi": "Thông điệp bằng tiếng Việt",
-          "text_en": "Thông điệp bằng tiếng Anh",
-          "isSad": boolean,
-          "aiReply_vi": "Lời động viên bằng tiếng Việt (nếu isSad = true)",
-          "aiReply_en": "Lời động viên bằng tiếng Anh (nếu isSad = true)"
-        }
-      `;
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-3-flash-preview',
-        contents: prompt,
-        config: {
-          responseMimeType: "application/json",
-        }
-      });
-
-      const resultText = response.text || "{}";
-      const result = JSON.parse(resultText);
-
-      if (!result.isApproved) {
-        setError(result.rejectionReason || t.moderationError);
-        setIsSending(false);
+      // Moderation, translation and saving all happen on the server.
+      const res = await api.releaseFirefly({ message: input, lang });
+      if (!res.approved) {
+        setError(res.reason || t.moderationError);
         return;
       }
+      if (typeof res.used === 'number') setUsageCount(res.used);
 
-      const newFirefly = {
-        text_vi: result.text_vi || input,
-        text_en: result.text_en || input,
-        authorId: auth.currentUser?.uid || 'anonymous',
-        createdAt: new Date().toISOString(),
-        isSad: result.isSad || false,
-        aiReply_vi: result.aiReply_vi || '',
-        aiReply_en: result.aiReply_en || '',
-        energy: 0,
-        dailyEnergy: {}
-      };
-
-      try {
-        await addDoc(collection(db, 'fireflies'), newFirefly);
-        incrementUsage();
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, 'fireflies');
-      }
-      
       setInput('');
       setIsInputExpanded(false);
-      // Refresh garden to show the new firefly is handled by onSnapshot
+      // The new firefly appears through onSnapshot.
 
     } catch (err) {
       console.error("Error sending firefly:", err);
-      setError(t.moderationError);
+      if (errorCode(err) === 'resource-exhausted') {
+        setUsageCount(DAILY_LIMIT);
+        setError(t.limitReached);
+      } else {
+        setError(t.moderationError);
+      }
     } finally {
       setIsSending(false);
     }

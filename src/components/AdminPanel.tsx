@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react';
-import { collection, query, getDocs, doc, updateDoc, deleteDoc, orderBy, onSnapshot } from 'firebase/firestore';
+import { collection, query, doc, deleteDoc, orderBy, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
+import { api } from '../lib/api';
 import { Trash2, Ban, CheckCircle, Users, Activity, Sparkles } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useLanguage } from '../lib/LanguageContext';
@@ -68,16 +69,11 @@ export default function AdminPanel() {
 
   const toggleUserStatus = async (userId: string, currentStatus: boolean) => {
     try {
-      await updateDoc(doc(db, 'users', userId), {
-        isDisabled: !currentStatus
-      });
+      // Also disables the Firebase Auth account, so the user cannot sign in at all.
+      await api.setUserDisabled({ uid: userId, disabled: !currentStatus });
     } catch (err) {
       console.error("Error updating user:", err);
-      try {
-        handleFirestoreError(err, OperationType.UPDATE, `users/${userId}`);
-      } catch (formattedErr) {
-        setAsyncError(formattedErr as Error);
-      }
+      alert(lang === 'vi' ? 'Không thể cập nhật người dùng.' : 'Could not update the user.');
     }
   };
 
