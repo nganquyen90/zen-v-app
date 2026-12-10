@@ -17,10 +17,11 @@ service cloud.firestore {
       return signedIn() && request.auth.uid == uid;
     }
 
-    // Fields a user may set on their own profile.
+    // Fields a user may set on their own profile. role, isDisabled, parentConsent and
+    // parentEmail are written only by the Admin SDK (Cloud Functions / set-admin script).
     function allowedProfileKeys() {
       return ['uid', 'email', 'name', 'createdAt', 'waterLevel', 'growthStage',
-              'lastActive', 'emergencyNumber'];
+              'lastActive', 'emergencyNumber', 'birthYear', 'onboardingDone'];
     }
 
     function validProfile(data) {
@@ -30,7 +31,10 @@ service cloud.firestore {
     function validFields(data) {
       return (!('name' in data) || (data.name is string && data.name.size() <= 80))
         && (!('emergencyNumber' in data)
-            || (data.emergencyNumber is string && data.emergencyNumber.matches('^[0-9+ ()-]{0,20}$')));
+            || (data.emergencyNumber is string && data.emergencyNumber.matches('^[0-9+ ()-]{0,20}$')))
+        && (!('birthYear' in data)
+            || (data.birthYear is int && data.birthYear >= 1990 && data.birthYear <= request.time.year()))
+        && (!('onboardingDone' in data) || data.onboardingDone is bool);
     }
 
     match /users/{uid} {
@@ -40,15 +44,41 @@ service cloud.firestore {
         && validProfile(request.resource.data)
         && request.resource.data.uid == uid;
 
-      // role and isDisabled are not in the allowed list, so only the Admin SDK
-      // (Cloud Functions / set-admin script) can change them.
+      // birthYear can be set once (it decides whether parent consent is needed), never changed.
       allow update: if isOwner(uid)
         && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['name', 'lastActive', 'emergencyNumber', 'waterLevel', 'growthStage'])
+             .hasOnly(['name', 'lastActive', 'emergencyNumber', 'waterLevel', 'growthStage',
+                       'birthYear', 'onboardingDone'])
+        && (!('birthYear' in resource.data) || request.resource.data.birthYear == resource.data.birthYear)
         && validFields(request.resource.data);
 
       // Account deletion goes through the deleteAccount function.
       allow delete: if false;
+
+      // Daily mood check-ins. Only the child reads them; parents get trends through a function.
+      match /checkins/{id} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && request.resource.data.keys().hasOnly(['mood', 'tags', 'date', 'createdAt'])
+          && request.resource.data.mood is int && request.resource.data.mood >= 1 && request.resource.data.mood <= 5
+          && request.resource.data.tags is list && request.resource.data.tags.size() <= 3
+          && request.resource.data.date is string && request.resource.data.date.size() == 10
+          && request.resource.data.createdAt is int;
+        allow update: if isOwner(uid)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['afterMood'])
+          && request.resource.data.afterMood is int
+          && request.resource.data.afterMood >= 1 && request.resource.data.afterMood <= 5;
+        allow delete: if false;
+      }
+
+      // One document per day with self-care activity (drives the habit garden).
+      match /days/{date} {
+        allow read: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && request.resource.data.keys().hasOnly(['date', 'checkin', 'relax', 'journal'])
+          && request.resource.data.date == date;
+        allow delete: if false;
+      }
     }
 
     // Daily AI quota. Written only by Cloud Functions; users may read their own count.
@@ -57,15 +87,42 @@ service cloud.firestore {
       allow write: if false;
     }
 
-    // Community messages. Created and energized only by Cloud Functions (after AI moderation).
+    // Community messages. Created, energized, reported and removed only through Cloud Functions.
     match /fireflies/{id} {
       allow read: if signedIn();
-      allow create, update: if false;
-      allow delete: if isAdmin();
+      allow write: if false;
 
       match /taps/{uid} {
         allow read, write: if false;
       }
+      match /reports/{uid} {
+        allow read: if isAdmin();
+        allow write: if false;
+      }
+    }
+
+    // Fireflies hidden after reports, waiting for an admin.
+    match /fireflies_hidden/{id} {
+      allow read: if isAdmin();
+      allow write: if false;
+      match /{rest=**} {
+        allow read: if isAdmin();
+        allow write: if false;
+      }
+    }
+
+    // Server-only: parent consent tokens, email queue.
+    match /consents/{token} {
+      allow read, write: if false;
+    }
+    match /mail/{id} {
+      allow read, write: if false;
+    }
+
+    // Record of admin actions. Admins can read it; nobody can change it.
+    match /adminLogs/{id} {
+      allow read: if isAdmin();
+      allow write: if false;
     }
   }
 }

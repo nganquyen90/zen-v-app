@@ -1,315 +1,255 @@
-import { useState, useEffect } from 'react';
-import { Sparkles, Clock, CheckCircle2 } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Sparkles, CheckCircle2 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useLanguage } from '../lib/LanguageContext';
+import { auth } from '../firebase';
+import { markActiveDay, todayVN } from '../lib/checkins';
+import Garden from './Garden';
 
-const TRANSLATIONS = {
+/**
+ * "Góc nhỏ ngăn nắp": calm sorting game.
+ * No countdown (a timer turning red works against relaxation). Items can be dragged,
+ * or tapped then tapped onto a slot, which is easier for small hands and screen readers.
+ */
+const T = {
   vi: {
-    subtitle: "Sắp xếp & Chữa lành",
-    session: "Lượt",
-    title: "Góc Nhỏ Ngăn Nắp",
-    description: "Dành 7 phút để sắp xếp lại hộp bút màu, tìm lại sự bình yên trong tâm trí.",
-    limitReached: "Hôm nay bạn đã thư giãn đủ rồi. Hãy dành năng lượng cho việc khác nhé! Hẹn gặp lại ngày mai.",
-    startBtn: "Bắt đầu dọn dẹp",
-    perfect: "Hoàn hảo!",
-    winDesc: "Mọi thứ đã vào đúng vị trí. Hy vọng bạn cảm thấy nhẹ nhõm hơn.",
-    backBtn: "Quay lại",
-    tray: "Hộp Bút Màu",
-    desk: "Bàn Học",
+    tab: 'Thư giãn',
+    title: 'Góc nhỏ ngăn nắp',
+    description: 'Chậm rãi sắp xếp mọi thứ về đúng chỗ. Không tính giờ, không vội vàng.',
+    hint: 'Kéo đồ vật vào đúng ô, hoặc chạm vào đồ vật rồi chạm vào ô.',
+    limitReached: 'Hôm nay bạn đã thư giãn đủ rồi. Hãy dành năng lượng cho việc khác nhé! Hẹn gặp lại ngày mai.',
+    choose: 'Chọn một góc để dọn',
+    perfect: 'Gọn gàng rồi!',
+    winDesc: 'Mọi thứ đã vào đúng vị trí. Hy vọng bạn thấy nhẹ nhõm hơn.',
+    backBtn: 'Quay lại',
+    session: 'Lượt hôm nay',
+    levels: { pencils: 'Hộp bút màu', books: 'Kệ sách', stones: 'Đá cuội' },
   },
   en: {
-    subtitle: "Satisfying Cleanup",
-    session: "Session",
-    title: "Tidy Corner",
-    description: "Take 7 minutes to organize the color pencils and find peace of mind.",
+    tab: 'Relax',
+    title: 'Tidy Corner',
+    description: 'Slowly put everything back in its place. No timer, no rush.',
+    hint: 'Drag an item to its slot, or tap an item then tap a slot.',
     limitReached: "You've relaxed enough for today. Save your energy for other things! See you tomorrow.",
-    startBtn: "Start cleaning",
-    perfect: "Perfect!",
-    winDesc: "Everything is in its right place. Hope you feel more relieved.",
-    backBtn: "Go back",
-    tray: "Pencil Box",
-    desk: "Desk",
-  }
+    choose: 'Pick a corner to tidy',
+    perfect: 'All tidy!',
+    winDesc: 'Everything is in its right place. Hope you feel lighter.',
+    backBtn: 'Go back',
+    session: 'Sessions today',
+    levels: { pencils: 'Pencil box', books: 'Bookshelf', stones: 'Pebbles' },
+  },
 };
 
-const COLORS = [
-  { id: 'red', hex: '#fca5a5', name: 'Red' },
-  { id: 'orange', hex: '#fdba74', name: 'Orange' },
-  { id: 'yellow', hex: '#fde047', name: 'Yellow' },
-  { id: 'green', hex: '#86efac', name: 'Green' },
-  { id: 'blue', hex: '#93c5fd', name: 'Blue' },
-  { id: 'indigo', hex: '#a5b4fc', name: 'Indigo' },
-  { id: 'violet', hex: '#d8b4fe', name: 'Violet' },
-];
+type Item = { id: string; color: string; w: number; h: number; radius: string };
+type LevelId = 'pencils' | 'books' | 'stones';
 
-const shuffle = (array: any[]) => {
-  const newArray = [...array];
-  for (let i = newArray.length - 1; i > 0; i--) {
+const LEVELS: Record<LevelId, { icon: string; items: Item[] }> = {
+  pencils: {
+    icon: '🖍️',
+    items: ['#fca5a5', '#fdba74', '#fde047', '#86efac', '#93c5fd', '#a5b4fc', '#d8b4fe'].map((c, i) => ({
+      id: `p${i}`, color: c, w: 36, h: 120, radius: '9999px',
+    })),
+  },
+  books: {
+    icon: '📚',
+    items: [
+      ['#fecaca', 70], ['#fed7aa', 90], ['#bbf7d0', 110], ['#bfdbfe', 130], ['#ddd6fe', 150],
+    ].map(([c, h], i) => ({ id: `b${i}`, color: c as string, w: 44, h: h as number, radius: '6px' })),
+  },
+  stones: {
+    icon: '🪨',
+    items: [28, 40, 52, 64, 76].map((s, i) => ({
+      id: `s${i}`, color: ['#e7e5e4', '#d6d3d1', '#cbd5e1', '#d1d5db', '#e2e8f0'][i], w: s, h: s, radius: '9999px',
+    })),
+  },
+};
+
+const MAX_SESSIONS = 3;
+
+function shuffle<T>(array: T[]) {
+  const a = [...array];
+  for (let i = a.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
-    [newArray[i], newArray[j]] = [newArray[j], newArray[i]];
+    [a[i], a[j]] = [a[j], a[i]];
   }
-  return newArray;
-};
+  return a;
+}
+
+function playClick() {
+  try {
+    const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new Ctx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.connect(gain).connect(ctx.destination);
+    osc.frequency.setValueAtTime(900, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(600, ctx.currentTime + 0.08);
+    gain.gain.setValueAtTime(0.15, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.15);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.16);
+    osc.onended = () => ctx.close();
+  } catch { /* sound is optional */ }
+}
 
 export default function Game() {
-  const [sessionCount, setSessionCount] = useState(0);
-  const [timeLeft, setTimeLeft] = useState<number>(7 * 60);
-  const [isSessionActive, setIsSessionActive] = useState(false);
-  const [hasWon, setHasWon] = useState(false);
-  
-  const [shuffledColors, setShuffledColors] = useState(COLORS);
-  const [placedColors, setPlacedColors] = useState<string[]>([]);
   const { lang } = useLanguage();
-  const t = TRANSLATIONS[lang];
+  const t = T[lang];
+  const storageKey = `zenv_tidy_${auth.currentUser?.uid ?? 'anonymous'}`;
+  const [sessionCount, setSessionCount] = useState(0);
+  const [level, setLevel] = useState<LevelId | null>(null);
+  const [order, setOrder] = useState<Item[]>([]);
+  const [placed, setPlaced] = useState<string[]>([]);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [hasWon, setHasWon] = useState(false);
+  const [gardenKey, setGardenKey] = useState(0);
 
-  // Load session count
   useEffect(() => {
-    const today = new Date().toDateString();
-    const storedDate = localStorage.getItem('tidyMind_date');
-    const storedCount = localStorage.getItem('tidyMind_count');
+    const saved = JSON.parse(localStorage.getItem(storageKey) || '{}');
+    setSessionCount(saved.date === todayVN() ? saved.count || 0 : 0);
+  }, [storageKey]);
 
-    if (storedDate === today && storedCount) {
-      setSessionCount(parseInt(storedCount, 10));
-    } else {
-      localStorage.setItem('tidyMind_date', today);
-      localStorage.setItem('tidyMind_count', '0');
-      setSessionCount(0);
-    }
-  }, []);
+  const items = useMemo(() => (level ? LEVELS[level].items : []), [level]);
 
-  // Timer
-  useEffect(() => {
-    let interval: NodeJS.Timeout;
-    if (isSessionActive && timeLeft > 0) {
-      interval = setInterval(() => {
-        setTimeLeft((prev) => {
-          if (prev <= 1) {
-            setIsSessionActive(false);
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-    }
-    return () => clearInterval(interval);
-  }, [isSessionActive, timeLeft]);
-
-  const startNewSession = () => {
-    if (sessionCount >= 3) return;
-
-    const newCount = sessionCount + 1;
-    setSessionCount(newCount);
-    localStorage.setItem('tidyMind_count', newCount.toString());
-    
-    setShuffledColors(shuffle(COLORS));
-    setPlacedColors([]);
-    setTimeLeft(7 * 60);
-    setIsSessionActive(true);
+  const start = (id: LevelId) => {
+    if (sessionCount >= MAX_SESSIONS) return;
+    const count = sessionCount + 1;
+    setSessionCount(count);
+    localStorage.setItem(storageKey, JSON.stringify({ date: todayVN(), count }));
+    setLevel(id);
+    setOrder(shuffle(LEVELS[id].items));
+    setPlaced([]);
+    setSelected(null);
     setHasWon(false);
   };
 
-  const playClickSound = () => {
-    try {
-      const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
-      const oscillator = audioCtx.createOscillator();
-      const gainNode = audioCtx.createGain();
-      
-      oscillator.connect(gainNode);
-      gainNode.connect(audioCtx.destination);
-      
-      oscillator.type = 'sine';
-      oscillator.frequency.setValueAtTime(1200, audioCtx.currentTime); // High pitch click
-      oscillator.frequency.exponentialRampToValueAtTime(800, audioCtx.currentTime + 0.05);
-      
-      gainNode.gain.setValueAtTime(0, audioCtx.currentTime);
-      gainNode.gain.linearRampToValueAtTime(0.2, audioCtx.currentTime + 0.01);
-      gainNode.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.1);
-      
-      oscillator.start(audioCtx.currentTime);
-      oscillator.stop(audioCtx.currentTime + 0.1);
-    } catch (e) {
-      console.error("Audio playback failed", e);
-    }
+  const place = (itemId: string, slotId: string) => {
+    if (itemId !== slotId || placed.includes(itemId)) return false;
+    setPlaced((prev) => [...prev, itemId]);
+    setSelected(null);
+    playClick();
+    return true;
   };
 
-  const handleDragEnd = (e: any, info: any, color: any) => {
-    const target = e.target;
-    const originalVisibility = target.style.visibility;
-    target.style.visibility = 'hidden';
-    
-    const elementBelow = document.elementFromPoint(info.point.x, info.point.y);
-    
-    target.style.visibility = originalVisibility;
-
-    const dropZone = elementBelow?.closest('[data-drop-zone]');
-    if (dropZone) {
-      const expectedId = dropZone.getAttribute('data-expected-id');
-      if (expectedId === color.id) {
-        setPlacedColors(prev => [...prev, color.id]);
-        playClickSound();
-      }
-    }
-  };
-
-  // Check win condition
   useEffect(() => {
-    if (placedColors.length === COLORS.length && isSessionActive) {
-      setTimeout(() => {
-        setIsSessionActive(false);
+    if (level && placed.length === items.length && items.length > 0) {
+      const id = window.setTimeout(() => {
         setHasWon(true);
-      }, 800);
+        markActiveDay('relax');
+        setGardenKey((k) => k + 1);
+      }, 600);
+      return () => window.clearTimeout(id);
     }
-  }, [placedColors, isSessionActive]);
+  }, [placed, items, level]);
 
-  const formatTime = (seconds: number) => {
-    const m = Math.floor(seconds / 60);
-    const s = seconds % 60;
-    return `${m}:${s.toString().padStart(2, '0')}`;
+  const handleDragEnd = (e: MouseEvent | TouchEvent | PointerEvent, point: { x: number; y: number }, item: Item) => {
+    const target = e.target as HTMLElement;
+    const prev = target.style.visibility;
+    target.style.visibility = 'hidden';
+    const below = document.elementFromPoint(point.x, point.y);
+    target.style.visibility = prev;
+    const slot = below?.closest('[data-slot]')?.getAttribute('data-slot');
+    if (slot) place(item.id, slot);
   };
 
   return (
-    <div className="flex flex-col h-full bg-[#faf9f7] font-sans">
-      {/* Header */}
-      <div className="px-6 py-4 flex items-center justify-between bg-white/50 backdrop-blur-sm border-b border-slate-100/50 sticky top-0 z-20">
-        <div>
-          <h2 className="text-lg font-medium text-slate-800 flex items-center gap-2">
-            <Sparkles size={18} className="text-amber-400" />
-            Tidy Mind
-          </h2>
-          <p className="text-[11px] text-slate-500 uppercase tracking-wider font-medium mt-0.5">{t.subtitle}</p>
-        </div>
-        
-        <div className="flex flex-col items-end gap-1.5">
-          {isSessionActive && (
-            <div className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium transition-colors ${timeLeft <= 60 ? 'bg-red-50 text-red-500' : 'bg-slate-100 text-slate-600'}`}>
-              <Clock size={14} />
-              {formatTime(timeLeft)}
-            </div>
-          )}
-          <div className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider">
-            {t.session} {sessionCount}/3
-          </div>
-        </div>
+    <div className="flex flex-col h-full bg-[#faf9f7] font-sans overflow-y-auto">
+      <div className="p-6 pb-2">
+        <Garden refreshKey={gardenKey} />
       </div>
 
-      {/* Main Content */}
-      <div className="flex-1 overflow-y-auto relative">
+      <div className="p-6 pt-4">
+        <div className="flex items-center justify-between mb-3">
+          <h3 className="text-lg font-medium text-slate-800 flex items-center gap-2">
+            <Sparkles size={18} className="text-amber-400" />
+            {t.title}
+          </h3>
+          <span className="text-[11px] text-slate-400 font-semibold uppercase tracking-wider">{t.session} {sessionCount}/{MAX_SESSIONS}</span>
+        </div>
+
         <AnimatePresence mode="wait">
-          {!isSessionActive && !hasWon && (
-            <motion.div 
-              key="start"
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -10 }}
-              className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center"
-            >
-              <div className="w-20 h-20 bg-white shadow-sm rounded-full flex items-center justify-center text-slate-300 mb-6 border border-slate-100">
-                <Sparkles size={32} />
-              </div>
-              <h3 className="text-2xl font-medium text-slate-800 mb-3">{t.title}</h3>
-              <p className="text-slate-500 mb-8 max-w-[260px] leading-relaxed text-sm">
-                {t.description}
-              </p>
-              
-              {sessionCount >= 3 ? (
-                <div className="bg-amber-50/80 text-amber-700 px-6 py-4 rounded-2xl text-sm max-w-[280px] border border-amber-100/50">
-                  {t.limitReached}
-                </div>
+          {!level && (
+            <motion.div key="pick" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+              <p className="text-slate-500 text-sm mb-4">{t.description}</p>
+              {sessionCount >= MAX_SESSIONS ? (
+                <div className="bg-amber-50 text-amber-700 px-5 py-4 rounded-2xl text-sm border border-amber-100">{t.limitReached}</div>
               ) : (
-                <button
-                  onClick={startNewSession}
-                  className="px-8 py-4 bg-slate-800 text-white rounded-full font-medium hover:bg-slate-700 transition-all active:scale-95 shadow-sm text-sm"
-                >
-                  {t.startBtn}
-                </button>
+                <>
+                  <p className="text-xs text-slate-400 mb-2">{t.choose}</p>
+                  <div className="grid grid-cols-3 gap-3">
+                    {(Object.keys(LEVELS) as LevelId[]).map((id) => (
+                      <button key={id} onClick={() => start(id)} className="p-4 bg-white rounded-2xl border border-slate-100 shadow-sm flex flex-col items-center gap-2">
+                        <span className="text-3xl" aria-hidden>{LEVELS[id].icon}</span>
+                        <span className="text-xs font-medium text-slate-600">{t.levels[id]}</span>
+                      </button>
+                    ))}
+                  </div>
+                </>
               )}
             </motion.div>
           )}
 
-          {!isSessionActive && hasWon && (
-            <motion.div 
-              key="win"
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center"
-            >
-              <motion.div 
-                initial={{ rotate: -10, scale: 0 }}
-                animate={{ rotate: 0, scale: 1 }}
-                transition={{ type: "spring", bounce: 0.5, delay: 0.2 }}
-                className="w-20 h-20 bg-green-50 rounded-full flex items-center justify-center text-green-500 mb-6"
-              >
-                <CheckCircle2 size={40} />
-              </motion.div>
-              <h3 className="text-2xl font-medium text-slate-800 mb-3">{t.perfect}</h3>
-              <p className="text-slate-500 mb-8 max-w-[260px] leading-relaxed text-sm">
-                {t.winDesc}
-              </p>
-              <button
-                onClick={() => setHasWon(false)}
-                className="px-8 py-4 bg-white border border-slate-200 text-slate-700 rounded-full font-medium hover:bg-slate-50 transition-all active:scale-95 text-sm shadow-sm"
-              >
+          {level && hasWon && (
+            <motion.div key="win" initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} className="flex flex-col items-center text-center py-8">
+              <CheckCircle2 size={48} className="text-green-500 mb-4" />
+              <h3 className="text-2xl font-medium text-slate-800 mb-2">{t.perfect}</h3>
+              <p className="text-slate-500 mb-6 max-w-[260px] text-sm">{t.winDesc}</p>
+              <button onClick={() => setLevel(null)} className="px-8 py-3 bg-white border border-slate-200 text-slate-700 rounded-full font-medium text-sm">
                 {t.backBtn}
               </button>
             </motion.div>
           )}
 
-          {isSessionActive && (
-            <motion.div 
-              key="game"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              className="absolute inset-0 flex flex-col p-6 pb-24"
-            >
-              {/* Tray (Drop Zones) */}
-              <div className="bg-white p-6 rounded-[2rem] shadow-sm border border-slate-100 mb-8">
-                <h4 className="text-[10px] font-bold text-slate-300 uppercase tracking-widest mb-6 text-center">{t.tray}</h4>
-                <div className="flex justify-between gap-2">
-                  {COLORS.map(color => (
-                    <div 
-                      key={`slot-${color.id}`}
-                      data-drop-zone 
-                      data-expected-id={color.id}
-                      className="w-10 h-32 rounded-full border-2 border-dashed border-slate-200 flex items-center justify-center relative bg-slate-50/50"
-                    >
-                      {placedColors.includes(color.id) && (
-                        <motion.div 
-                          layoutId={`item-${color.id}`}
-                          className="absolute inset-0 rounded-full shadow-[0_0_15px_rgba(255,255,255,0.8)]"
-                          style={{ backgroundColor: color.hex }}
-                          initial={{ scale: 1.2, filter: 'brightness(1.5)' }}
-                          animate={{ scale: 1, filter: 'brightness(1)' }}
-                          transition={{ type: 'spring', stiffness: 400, damping: 25 }}
-                        />
-                      )}
-                    </div>
-                  ))}
+          {level && !hasWon && (
+            <motion.div key="play" initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="flex flex-col gap-6">
+              <p className="text-xs text-slate-400 text-center">{t.hint}</p>
+              <div className="bg-white p-5 rounded-[2rem] shadow-sm border border-slate-100">
+                <h4 className="text-[10px] font-bold text-slate-300 uppercase tracking-widest mb-4 text-center">{t.levels[level]}</h4>
+                <div className="flex justify-between items-end gap-2">
+                  {items.map((item) => {
+                    const isPlaced = placed.includes(item.id);
+                    return (
+                      <button
+                        key={item.id}
+                        data-slot={item.id}
+                        onClick={() => selected && place(selected, item.id)}
+                        aria-label={`slot ${item.id}`}
+                        className="border-2 border-dashed border-slate-200 bg-slate-50/50 relative flex items-center justify-center"
+                        style={{ width: item.w + 6, height: item.h + 6, borderRadius: item.radius }}
+                      >
+                        {isPlaced && (
+                          <motion.span
+                            className="absolute inset-0"
+                            style={{ backgroundColor: item.color, borderRadius: item.radius }}
+                            initial={{ scale: 1.2 }}
+                            animate={{ scale: 1 }}
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
-              {/* Desk (Draggable Items) */}
-              <div className="flex-1 bg-white/50 rounded-[2rem] border border-slate-100 p-6 relative">
-                <h4 className="text-[10px] font-bold text-slate-300 uppercase tracking-widest mb-6 text-center">{t.desk}</h4>
-                <div className="flex flex-wrap justify-center gap-4">
-                  {shuffledColors.map(color => {
-                    if (placedColors.includes(color.id)) {
-                      return <div key={`empty-${color.id}`} className="w-10 h-32" />;
-                    }
-                    return (
-                      <motion.div
-                        key={`drag-${color.id}`}
-                        layoutId={`item-${color.id}`}
+              <div className="bg-white/60 rounded-[2rem] border border-slate-100 p-5 min-h-[180px]">
+                <div className="flex flex-wrap justify-center items-end gap-4">
+                  {order.map((item) =>
+                    placed.includes(item.id) ? (
+                      <span key={item.id} style={{ width: item.w, height: item.h }} />
+                    ) : (
+                      <motion.button
+                        key={item.id}
                         drag
                         dragSnapToOrigin
-                        onDragEnd={(e, info) => handleDragEnd(e, info, color)}
-                        whileDrag={{ scale: 1.05, zIndex: 50, cursor: 'grabbing', boxShadow: '0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1)' }}
-                        className="w-10 h-32 rounded-full cursor-grab shadow-md border border-black/5 relative z-10 touch-none"
-                        style={{ backgroundColor: color.hex }}
+                        onDragEnd={(e, info) => handleDragEnd(e, info.point, item)}
+                        onClick={() => setSelected((s) => (s === item.id ? null : item.id))}
+                        aria-pressed={selected === item.id}
+                        whileDrag={{ scale: 1.05, zIndex: 50 }}
+                        className={`shadow-md border border-black/5 touch-none cursor-grab ${selected === item.id ? 'ring-4 ring-amber-300' : ''}`}
+                        style={{ width: item.w, height: item.h, backgroundColor: item.color, borderRadius: item.radius }}
                       />
-                    );
-                  })}
+                    ),
+                  )}
                 </div>
               </div>
             </motion.div>

@@ -1,10 +1,11 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { Send, Sparkles, X, Loader2, Info } from 'lucide-react';
+import { Send, Sparkles, X, Loader2, Info, Flag } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useLanguage } from '../lib/LanguageContext';
 import { collection, query, orderBy, limit, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
 import { api, errorCode, getUsage } from '../lib/api';
+import { useCrisis } from '../lib/CrisisContext';
 
 const TRANSLATIONS = {
   vi: {
@@ -18,7 +19,13 @@ const TRANSLATIONS = {
     aiName: "Đom đóm thông thái",
     moderationError: "Không thể kiểm duyệt tin nhắn lúc này. Vui lòng thử lại sau.",
     fetchError: "Không thể tải thông điệp. Vui lòng thử lại sau.",
-    limitReached: "Bạn đã thả tối đa 3 đom đóm hôm nay. Hãy quay lại vào ngày mai nhé!"
+    limitReached: "Bạn đã thả tối đa 3 đom đóm hôm nay. Hãy quay lại vào ngày mai nhé!",
+    hint: "Chạm vào đom đóm để đọc · Chạm đúp để tiếp năng lượng",
+    report: "Báo cáo",
+    reportTitle: "Thông điệp này có vấn đề gì?",
+    reasons: { hurtful: "Lời lẽ xúc phạm, bắt nạt", personal: "Lộ thông tin cá nhân", sad: "Người viết có vẻ đang gặp nguy hiểm", other: "Lý do khác" },
+    reported: "Cảm ơn bạn! Đội Zen-V sẽ xem xét thông điệp này.",
+    rules: "Hãy tử tế. Không ghi tên thật, số điện thoại, trường lớp hay mạng xã hội."
   },
   en: {
     title: "Firefly Garden",
@@ -31,7 +38,13 @@ const TRANSLATIONS = {
     aiName: "Wise Firefly",
     moderationError: "Could not moderate message right now. Please try again later.",
     fetchError: "Could not load messages. Please try again later.",
-    limitReached: "You've released the maximum of 3 fireflies today. Come back tomorrow!"
+    limitReached: "You've released the maximum of 3 fireflies today. Come back tomorrow!",
+    hint: "Tap a firefly to read · Double-tap to send it energy",
+    report: "Report",
+    reportTitle: "What is wrong with this message?",
+    reasons: { hurtful: "Hurtful or bullying", personal: "Shares personal information", sad: "The writer may be in danger", other: "Something else" },
+    reported: "Thank you! The Zen-V team will review this message.",
+    rules: "Be kind. No real names, phone numbers, schools or social media."
   }
 };
 
@@ -66,6 +79,24 @@ export default function Circles() {
   const [isInputExpanded, setIsInputExpanded] = useState(false);
   const [pulsingFireflyId, setPulsingFireflyId] = useState<string | null>(null);
   const [usageCount, setUsageCount] = useState(0);
+  const [reporting, setReporting] = useState(false);
+  const [reportDone, setReportDone] = useState(false);
+  const { openCrisis } = useCrisis();
+
+  const report = async (reason: 'hurtful' | 'personal' | 'sad' | 'other') => {
+    if (!selectedFirefly) return;
+    const id = selectedFirefly.id;
+    setReporting(false);
+    setReportDone(true);
+    // Hide it for this user right away; the server hides it for everyone after 3 reports.
+    setFireflies((prev) => prev.filter((f) => f.id !== id));
+    window.setTimeout(() => { setReportDone(false); setSelectedFirefly(null); }, 2000);
+    try {
+      await api.reportFirefly({ id, reason });
+    } catch (err) {
+      console.error('Report failed', err);
+    }
+  };
 
   const positionsRef = useRef<Record<string, {x: number, y: number, delay: number, duration: number}>>({});
   const lastTapRef = useRef<Record<string, number>>({});
@@ -80,17 +111,17 @@ export default function Circles() {
       const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
       const oscillator = audioCtx.createOscillator();
       const gainNode = audioCtx.createGain();
-      
+
       oscillator.connect(gainNode);
       gainNode.connect(audioCtx.destination);
-      
+
       oscillator.type = 'sine';
       oscillator.frequency.setValueAtTime(880, audioCtx.currentTime); // A5 note
-      
+
       gainNode.gain.setValueAtTime(0, audioCtx.currentTime);
       gainNode.gain.linearRampToValueAtTime(0.3, audioCtx.currentTime + 0.05);
       gainNode.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.5);
-      
+
       oscillator.start(audioCtx.currentTime);
       oscillator.stop(audioCtx.currentTime + 0.5);
     } catch (e) {
@@ -100,7 +131,7 @@ export default function Circles() {
 
   const handleDoubleClick = async (e: React.MouseEvent, firefly: FireflyData) => {
     e.stopPropagation();
-    
+
     // Trigger pulse effect and sound
     setPulsingFireflyId(firefly.id);
     playDingSound();
@@ -140,7 +171,7 @@ export default function Circles() {
   useEffect(() => {
     setIsLoading(true);
     const q = query(collection(db, 'fireflies'), orderBy('createdAt', 'desc'), limit(20));
-    
+
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const fetched: any[] = [];
       snapshot.forEach(doc => {
@@ -152,7 +183,7 @@ export default function Circles() {
         const shuffled = [...fetched].sort(() => 0.5 - Math.random());
         const selectedCount = Math.floor(Math.random() * 3) + 5;
         const selected = shuffled.slice(0, selectedCount);
-        
+
         selected.forEach(f => {
           positionsRef.current[f.id] = {
             x: Math.random() * 80 + 10,
@@ -210,6 +241,7 @@ export default function Circles() {
     try {
       // Moderation, translation and saving all happen on the server.
       const res = await api.releaseFirefly({ message: input, lang });
+      if (res.crisis) openCrisis();
       if (!res.approved) {
         setError(res.reason || t.moderationError);
         return;
@@ -237,7 +269,7 @@ export default function Circles() {
     <div className="flex flex-col h-full bg-slate-900 relative overflow-hidden">
       {/* Night Sky Background */}
       <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-indigo-900 via-slate-900 to-black z-0"></div>
-      
+
       {/* Stars */}
       <div className="absolute inset-0 z-0 opacity-50" style={{ backgroundImage: 'radial-gradient(circle at center, white 1px, transparent 1px)', backgroundSize: '24px 24px' }}></div>
 
@@ -249,6 +281,7 @@ export default function Circles() {
           <Sparkles size={20} className="text-amber-300" />
         </h2>
         <p className="text-xs text-indigo-200 mt-1 opacity-80">{t.subtitle}</p>
+        <p className="text-[11px] text-amber-100/70 mt-2">{t.hint}</p>
       </div>
 
       {/* Garden Area */}
@@ -288,12 +321,12 @@ export default function Circles() {
                     transition={{ duration: 0.6, ease: "easeOut" }}
                   />
                 )}
-                <motion.div 
+                <motion.div
                   className="bg-amber-200 rounded-full animate-pulse w-3 h-3"
                   animate={pulsingFireflyId === firefly.id ? {
                     scale: [
-                      1 + Math.min(firefly.energy || 0, 50) * 0.125, 
-                      (1 + Math.min(firefly.energy || 0, 50) * 0.125) * 1.5, 
+                      1 + Math.min(firefly.energy || 0, 50) * 0.125,
+                      (1 + Math.min(firefly.energy || 0, 50) * 0.125) * 1.5,
                       1 + Math.min(firefly.energy || 0, 50) * 0.125
                     ],
                     boxShadow: [
@@ -307,7 +340,7 @@ export default function Circles() {
                   }}
                   transition={{ duration: 0.5 }}
                 ></motion.div>
-                
+
                 {/* Preview bubble on hover */}
                 <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-max max-w-[200px] opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none">
                   <div className="bg-white/10 backdrop-blur-md border border-white/20 text-white text-[10px] p-2 rounded-xl line-clamp-2 text-center shadow-xl">
@@ -337,17 +370,35 @@ export default function Circles() {
                     {new Date(selectedFirefly.createdAt).toLocaleDateString(lang === 'vi' ? 'vi-VN' : 'en-US')}
                   </span>
                 </div>
-                <button 
-                  onClick={() => setSelectedFirefly(null)}
+                <button
+                  onClick={() => { setSelectedFirefly(null); setReporting(false); }}
                   className="text-white/50 hover:text-white bg-white/5 rounded-full p-2"
+                  aria-label="close"
                 >
                   <X size={16} />
                 </button>
               </div>
-              
+
               <p className="text-white text-sm leading-relaxed mb-4">
                 {lang === 'vi' ? selectedFirefly.text_vi : selectedFirefly.text_en}
               </p>
+
+              {reportDone ? (
+                <p className="text-xs text-amber-100 mb-2">{t.reported}</p>
+              ) : reporting ? (
+                <div className="space-y-2 mb-2">
+                  <p className="text-xs text-white/80">{t.reportTitle}</p>
+                  {(['hurtful', 'personal', 'sad', 'other'] as const).map((r) => (
+                    <button key={r} onClick={() => report(r)} className="block w-full text-left text-xs text-white bg-white/10 hover:bg-white/20 rounded-xl px-3 py-2">
+                      {t.reasons[r]}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <button onClick={() => setReporting(true)} className="flex items-center gap-1 text-[11px] text-white/60 hover:text-white mb-2">
+                  <Flag size={12} /> {t.report}
+                </button>
+              )}
 
               {selectedFirefly.isSad && (selectedFirefly.aiReply_vi || selectedFirefly.aiReply_en) && (
                 <div className="bg-indigo-900/40 border border-indigo-400/30 p-3 rounded-2xl mt-4">
@@ -382,20 +433,21 @@ export default function Circles() {
                     {usageCount}/{DAILY_LIMIT}
                   </span>
                 </div>
-                <button 
+                <button
                   onClick={() => setIsInputExpanded(false)}
                   className="text-white/50 hover:text-white bg-white/5 rounded-full p-2"
                 >
                   <X size={16} />
                 </button>
               </div>
-              
+
+              <p className="text-[10px] text-white/50 mb-2">{t.rules}</p>
               {error && (
                 <div className="mb-2 bg-red-500/10 border border-red-500/20 text-red-200 text-xs p-2 rounded-xl text-center">
                   {error}
                 </div>
               )}
-              
+
               {usageCount >= DAILY_LIMIT ? (
                 <div className="text-amber-200/80 text-sm text-center py-6 bg-black/20 rounded-2xl border border-white/10">
                   {t.limitReached}
@@ -415,7 +467,7 @@ export default function Circles() {
                     <span className={`text-[10px] font-medium ${input.length >= 150 ? 'text-red-400' : 'text-white/40'}`}>
                       {input.length}/150
                     </span>
-                    <button 
+                    <button
                       onClick={handleSend}
                       disabled={!input.trim() || isSending || input.length > 150}
                       className="p-3 bg-amber-500 text-slate-900 rounded-full hover:bg-amber-400 disabled:opacity-50 transition-colors shadow-[0_0_10px_rgba(245,158,11,0.3)]"

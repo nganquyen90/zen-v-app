@@ -1,19 +1,24 @@
 import { useState, useEffect, useRef } from 'react';
 import { useLanguage } from '../lib/LanguageContext';
-import { Loader2, Download, History, Edit3, Sparkles, Search } from 'lucide-react';
+import { Loader2, Download, History, Edit3, Sparkles, Search, Lock, LockOpen } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { toPng } from 'html-to-image';
 import { api } from '../lib/api';
 import { auth } from '../firebase';
+import { useCrisis } from '../lib/CrisisContext';
+import { markActiveDay } from '../lib/checkins';
+import { hasPin, removePin } from '../lib/pin';
+import PinLock from './PinLock';
+import WeeklyMood from './WeeklyMood';
 
 const LEGACY_JOURNAL_KEY = 'zenv_journal_entries';
 
 const getTagColor = (tag: string, isSelected: boolean = false) => {
   const lowerTag = tag.toLowerCase();
-  
+
   let baseColor = '';
   let selectedColor = '';
-  
+
   if (['học tập', 'sáng tạo', 'tập thể dục', 'sức khỏe', 'study', 'exercise', 'health', 'creative'].includes(lowerTag)) {
     baseColor = 'bg-emerald-50 text-emerald-600 border-emerald-200 hover:border-emerald-300';
     selectedColor = 'bg-emerald-500 text-white border-emerald-500';
@@ -106,7 +111,7 @@ interface JournalEntry {
   reflection: string;
 }
 
-export default function Journal() {
+export default function Journal({ aiEnabled = true }: { aiEnabled?: boolean }) {
   const { lang } = useLanguage();
   const t = TRANSLATIONS[lang];
 
@@ -117,6 +122,16 @@ export default function Journal() {
   const [isSaving, setIsSaving] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [entries, setEntries] = useState<JournalEntry[]>([]);
+  const { openCrisis } = useCrisis();
+  const uid = auth.currentUser?.uid ?? 'anonymous';
+  const [pinState, setPinState] = useState<'locked' | 'open' | 'creating'>(() => (hasPin(uid) ? 'locked' : 'open'));
+
+  // Lock again when the app goes to the background.
+  useEffect(() => {
+    const onHide = () => { if (document.visibilityState === 'hidden' && hasPin(uid)) setPinState('locked'); };
+    document.addEventListener('visibilitychange', onHide);
+    return () => document.removeEventListener('visibilitychange', onHide);
+  }, [uid]);
   // One journal per account, so people sharing a device do not see each other's entries.
   const storageKey = `zenv_journal_entries_${auth.currentUser?.uid ?? 'anonymous'}`;
 
@@ -139,7 +154,7 @@ export default function Journal() {
   }, [storageKey]);
 
   const toggleTag = (tag: string) => {
-    setSelectedTags(prev => 
+    setSelectedTags(prev =>
       prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]
     );
   };
@@ -152,9 +167,13 @@ export default function Journal() {
       const fallback = lang === "vi" ? "Mình luôn ở đây lắng nghe bạn." : "I am always here to listen to you.";
       let reflection = fallback;
       try {
-        // The prompt lives on the server; the note is sent as data, not pasted into the prompt.
-        const res = await api.journalReflect({ mood: selectedMood, tags: selectedTags, note: note.trim(), lang: lang as "vi" | "en" });
-        reflection = res.text || fallback;
+        // Without a parent's consent the entry is saved without an AI reflection.
+        if (aiEnabled) {
+          // The prompt lives on the server; the note is sent as data, not pasted into the prompt.
+          const res = await api.journalReflect({ mood: selectedMood, tags: selectedTags, note: note.trim(), lang: lang as "vi" | "en" });
+          reflection = res.text || fallback;
+          if (res.crisis) openCrisis();
+        }
       } catch (err) {
         // Keep the user's entry even when the AI is unavailable or the daily limit is reached.
         console.error("Error generating reflection:", err);
@@ -172,7 +191,8 @@ export default function Journal() {
       const updatedEntries = [newEntry, ...entries];
       setEntries(updatedEntries);
       localStorage.setItem(storageKey, JSON.stringify(updatedEntries));
-      
+      markActiveDay('journal');
+
       // Reset form
       setSelectedMood(null);
       setSelectedTags([]);
@@ -190,12 +210,12 @@ export default function Journal() {
   const filteredEntries = entries.filter(entry => {
     if (!searchQuery.trim()) return true;
     const query = searchQuery.toLowerCase();
-    
-    const hasTag = entry.tags.some(tag => 
-      tag.toLowerCase().includes(query) || 
+
+    const hasTag = entry.tags.some(tag =>
+      tag.toLowerCase().includes(query) ||
       `#${tag.toLowerCase()}`.includes(query)
     );
-    
+
     const date = new Date(entry.date);
     const formattedDate = new Intl.DateTimeFormat(lang === 'vi' ? 'vi-VN' : 'en-US', {
       weekday: 'long',
@@ -205,7 +225,7 @@ export default function Journal() {
       hour: '2-digit',
       minute: '2-digit'
     }).format(date).toLowerCase();
-    
+
     const hasDate = formattedDate.includes(query);
     const hasNote = entry.note.toLowerCase().includes(query);
 
@@ -215,7 +235,7 @@ export default function Journal() {
   const handleDownload = async (id: string) => {
     const element = document.getElementById(`journal-card-${id}`);
     if (!element) return;
-    
+
     try {
       const image = await toPng(element, {
         pixelRatio: 2,
@@ -233,6 +253,11 @@ export default function Journal() {
     }
   };
 
+  if (pinState === 'locked') return <PinLock uid={uid} mode="unlock" onDone={() => setPinState('open')} />;
+  if (pinState === 'creating') return <PinLock uid={uid} mode="create" onDone={() => setPinState('open')} onCancel={() => setPinState('open')} />;
+
+  const pinOn = hasPin(uid);
+
   return (
     <div className="flex flex-col h-full bg-sage-50">
       {/* Header Tabs */}
@@ -240,8 +265,8 @@ export default function Journal() {
         <button
           onClick={() => setActiveTab('new')}
           className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-xl text-sm font-medium transition-all ${
-            activeTab === 'new' 
-              ? 'bg-sage-600 text-white shadow-sm' 
+            activeTab === 'new'
+              ? 'bg-sage-600 text-white shadow-sm'
               : 'bg-white text-sage-600 border border-sage-200 hover:bg-sage-50'
           }`}
         >
@@ -251,13 +276,24 @@ export default function Journal() {
         <button
           onClick={() => setActiveTab('history')}
           className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-xl text-sm font-medium transition-all ${
-            activeTab === 'history' 
-              ? 'bg-sage-600 text-white shadow-sm' 
+            activeTab === 'history'
+              ? 'bg-sage-600 text-white shadow-sm'
               : 'bg-white text-sage-600 border border-sage-200 hover:bg-sage-50'
           }`}
         >
           <History size={16} />
           {t.history}
+        </button>
+        <button
+          onClick={() => {
+            if (!pinOn) setPinState('creating');
+            else if (window.confirm(lang === 'vi' ? 'Tắt mã PIN của nhật ký?' : 'Turn off the journal PIN?')) { removePin(uid); setPinState('open'); }
+          }}
+          className="px-3 rounded-xl bg-white border border-sage-200 text-sage-600"
+          aria-label={pinOn ? (lang === 'vi' ? 'Tắt mã PIN' : 'Turn off PIN') : (lang === 'vi' ? 'Đặt mã PIN' : 'Set a PIN')}
+          title={pinOn ? (lang === 'vi' ? 'Tắt mã PIN' : 'Turn off PIN') : (lang === 'vi' ? 'Đặt mã PIN' : 'Set a PIN')}
+        >
+          {pinOn ? <Lock size={16} /> : <LockOpen size={16} />}
         </button>
       </div>
 
@@ -280,8 +316,8 @@ export default function Journal() {
                       key={mood.value}
                       onClick={() => setSelectedMood(mood.value)}
                       className={`flex flex-col items-center gap-2 p-3 rounded-2xl border transition-all ${
-                        selectedMood === mood.value 
-                          ? `${mood.color} scale-110 shadow-sm` 
+                        selectedMood === mood.value
+                          ? `${mood.color} scale-110 shadow-sm`
                           : 'bg-white border-slate-200 grayscale-[0.5] opacity-70 hover:grayscale-0 hover:opacity-100'
                       }`}
                     >
@@ -342,6 +378,7 @@ export default function Journal() {
               transition={{ duration: 0.2 }}
               className="space-y-6"
             >
+              <WeeklyMood />
               <div className="relative">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
                 <input
@@ -371,14 +408,14 @@ export default function Journal() {
                   }).format(date);
 
                   return (
-                    <div 
-                      key={entry.id} 
+                    <div
+                      key={entry.id}
                       id={`journal-card-${entry.id}`}
                       className="bg-white rounded-3xl p-6 shadow-sm border border-sage-100 relative overflow-hidden"
                     >
                       {/* Decorative background */}
                       <div className="absolute top-0 right-0 w-32 h-32 bg-sage-50 rounded-bl-full -z-0 opacity-50"></div>
-                      
+
                       <div className="relative z-10">
                         <div className="flex justify-between items-start mb-4">
                           <div>
