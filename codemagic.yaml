@@ -12,6 +12,73 @@ workflows:
     scripts:
       - name: Install npm dependencies
         script: npm install
+
+      - name: Verify and repair native binary assets
+        script: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { execFileSync } = require('node:child_process');
+
+          function hasPngHeader(filePath) {
+            if (!fs.existsSync(filePath)) return false;
+            const buf = fs.readFileSync(filePath);
+            if (buf.length < 8) return false;
+            if (buf.includes(Buffer.from([0xef, 0xbf, 0xbd]))) return false;
+            return buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+          }
+
+          function findPngs(dir, list = []) {
+            if (!fs.existsSync(dir)) return list;
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) findPngs(full, list);
+              else if (entry.name.endsWith('.png')) list.push(full);
+            }
+            return list;
+          }
+
+          function validZip(filePath) {
+            if (!fs.existsSync(filePath)) return false;
+            const buf = fs.readFileSync(filePath);
+            if (buf.length < 22 || buf[0] !== 0x50 || buf[1] !== 0x4b) return false;
+            if (buf.includes(Buffer.from([0xef, 0xbf, 0xbd]))) return false;
+            return buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06])) !== -1;
+          }
+
+          const androidTgz = 'node_modules/@capacitor/cli/assets/android-template.tar.gz';
+          const iosTgz = 'node_modules/@capacitor/cli/assets/ios-spm-template.tar.gz';
+
+          if (fs.existsSync('android') && fs.existsSync(androidTgz)) {
+            if (!validZip('android/gradle/wrapper/gradle-wrapper.jar')) {
+              console.log('Restoring android/gradle/wrapper/gradle-wrapper.jar...');
+              execFileSync('tar', ['-xzf', androidTgz, '-C', 'android', 'gradle/wrapper/gradle-wrapper.jar']);
+            }
+            const badAndroidPngs = findPngs('android/app/src/main/res').filter((p) => !hasPngHeader(p));
+            if (badAndroidPngs.length > 0) {
+              console.log(`Restoring ${badAndroidPngs.length} Android PNG assets...`);
+              const members = execFileSync('tar', ['-tzf', androidTgz], { encoding: 'utf8' })
+                .split('\n')
+                .filter((m) => m.startsWith('app/src/main/res/') && m.endsWith('.png'));
+              if (members.length > 0) {
+                execFileSync('tar', ['-xzf', androidTgz, '-C', 'android', ...members]);
+              }
+            }
+          }
+
+          if (fs.existsSync('ios/App') && fs.existsSync(iosTgz)) {
+            const badIosPngs = findPngs('ios/App/App/Assets.xcassets').filter((p) => !hasPngHeader(p));
+            if (badIosPngs.length > 0) {
+              console.log(`Restoring ${badIosPngs.length} iOS PNG assets...`);
+              const members = execFileSync('tar', ['-tzf', iosTgz], { encoding: 'utf8' })
+                .split('\n')
+                .filter((m) => m.startsWith('App/App/Assets.xcassets/') && m.endsWith('.png'));
+              if (members.length > 0) {
+                execFileSync('tar', ['-xzf', iosTgz, '-C', 'ios', ...members]);
+              }
+            }
+          }
+          EOF
       
       - name: Build React (Vite) Web App
         script: npm run build
@@ -31,9 +98,8 @@ workflows:
           if [ -d "android" ]; then
             echo "Đang build Android APK..."
             cd android
-            # Dùng Gradle wrapper để đúng phiên bản Gradle mà project yêu cầu
             chmod +x gradlew
-            ./gradlew assembleDebug
+            ./gradlew assembleDebug --no-daemon || (sleep 5 && ./gradlew assembleDebug --no-daemon)
           else
             echo "Thư mục 'android' không tồn tại. Bỏ qua build Android."
             echo "Gợi ý: Chạy 'npx cap add android' ở máy local của bạn trước khi push code."
