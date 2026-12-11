@@ -83,9 +83,12 @@ export default function Circles() {
   const [reportDone, setReportDone] = useState(false);
   const { openCrisis } = useCrisis();
 
+  const hiddenIdsRef = useRef<Set<string>>(new Set());
+
   const report = async (reason: 'hurtful' | 'personal' | 'sad' | 'other') => {
     if (!selectedFirefly) return;
     const id = selectedFirefly.id;
+    hiddenIdsRef.current.add(id);
     setReporting(false);
     setReportDone(true);
     // Hide it for this user right away; the server hides it for everyone after 3 reports.
@@ -93,13 +96,14 @@ export default function Circles() {
     window.setTimeout(() => { setReportDone(false); setSelectedFirefly(null); }, 2000);
     try {
       await api.reportFirefly({ id, reason });
-    } catch (err) {
-      console.error('Report failed', err);
+    } catch {
+      // Locally hidden for this user even if report sync is unavailable
     }
   };
 
   const positionsRef = useRef<Record<string, {x: number, y: number, delay: number, duration: number}>>({});
   const lastTapRef = useRef<Record<string, number>>({});
+  const energyOverridesRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
     // The real limit is enforced by the server; this is only for display.
@@ -144,10 +148,10 @@ export default function Circles() {
     setFireflies(prev => prev.map(f => f.id === firefly.id ? { ...f, energy: previousEnergy + 1 } : f));
 
     try {
-      const res = await api.energizeFirefly({ id: firefly.id });
+      const res = await api.energizeFirefly({ id: firefly.id, baseEnergy: previousEnergy });
+      energyOverridesRef.current[firefly.id] = res.energy;
       setFireflies(prev => prev.map(f => f.id === firefly.id ? { ...f, energy: res.energy } : f));
-    } catch (err) {
-      console.error("Error energizing firefly:", err);
+    } catch {
       setFireflies(prev => prev.map(f => f.id === firefly.id ? { ...f, energy: previousEnergy } : f));
     }
   };
@@ -168,8 +172,73 @@ export default function Circles() {
     }
   };
 
+  const syncPositionsAndMerge = (items: Omit<FireflyData, 'x' | 'y' | 'delay' | 'duration'>[]) => {
+    if (Object.keys(positionsRef.current).length === 0 && items.length > 0) {
+      const shuffled = [...items].sort(() => 0.5 - Math.random());
+      const selectedCount = Math.floor(Math.random() * 3) + 5;
+      const selected = shuffled.slice(0, selectedCount);
+
+      selected.forEach(f => {
+        positionsRef.current[f.id] = {
+          x: Math.random() * 80 + 10,
+          y: Math.random() * 60 + 10,
+          delay: Math.random() * 5,
+          duration: Math.random() * 10 + 15
+        };
+      });
+    } else {
+      items.forEach(f => {
+        const isRecent = new Date().getTime() - new Date(f.createdAt).getTime() < 10000;
+        if (!positionsRef.current[f.id] && isRecent) {
+          positionsRef.current[f.id] = {
+            x: Math.random() * 80 + 10,
+            y: Math.random() * 60 + 10,
+            delay: Math.random() * 5,
+            duration: Math.random() * 10 + 15
+          };
+        }
+      });
+    }
+
+    return items
+      .filter(f => positionsRef.current[f.id])
+      .map(f => ({
+        ...f,
+        ...positionsRef.current[f.id]
+      })) as FireflyData[];
+  };
+
   useEffect(() => {
     setIsLoading(true);
+    let fsItems: Omit<FireflyData, 'x' | 'y' | 'delay' | 'duration'>[] = [];
+    let srvItems: Omit<FireflyData, 'x' | 'y' | 'delay' | 'duration'>[] = [];
+
+    const mergeAndRender = () => {
+      const byId = new Map<string, Omit<FireflyData, 'x' | 'y' | 'delay' | 'duration'>>();
+      for (const item of [...srvItems, ...fsItems]) {
+        if (hiddenIdsRef.current.has(item.id)) continue;
+        const overrideEnergy = energyOverridesRef.current[item.id];
+        const energy = typeof overrideEnergy === 'number'
+          ? Math.max(item.energy || 0, overrideEnergy)
+          : item.energy;
+        byId.set(item.id, { ...item, energy });
+      }
+      setFireflies(syncPositionsAndMerge(Array.from(byId.values())));
+    };
+
+    api.listServerFireflies()
+      .then((res) => {
+        srvItems = res.fireflies || [];
+        if (res.energyOverrides) {
+          energyOverridesRef.current = { ...res.energyOverrides, ...energyOverridesRef.current };
+        }
+        if (Array.isArray(res.hiddenIds)) {
+          res.hiddenIds.forEach((id) => hiddenIdsRef.current.add(id));
+        }
+        mergeAndRender();
+      })
+      .catch(() => {});
+
     const q = query(collection(db, 'fireflies'), orderBy('createdAt', 'desc'), limit(20));
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
@@ -177,50 +246,12 @@ export default function Circles() {
       snapshot.forEach(doc => {
         fetched.push({ id: doc.id, ...doc.data() });
       });
-
-      if (Object.keys(positionsRef.current).length === 0 && fetched.length > 0) {
-        // Initial load
-        const shuffled = [...fetched].sort(() => 0.5 - Math.random());
-        const selectedCount = Math.floor(Math.random() * 3) + 5;
-        const selected = shuffled.slice(0, selectedCount);
-
-        selected.forEach(f => {
-          positionsRef.current[f.id] = {
-            x: Math.random() * 80 + 10,
-            y: Math.random() * 60 + 10,
-            delay: Math.random() * 5,
-            duration: Math.random() * 10 + 15
-          };
-        });
-      } else {
-        // Check for newly added fireflies (not in positionsRef)
-        fetched.forEach(f => {
-          // If it's a new firefly created in the last 10 seconds, add it to screen
-          const isRecent = new Date().getTime() - new Date(f.createdAt).getTime() < 10000;
-          if (!positionsRef.current[f.id] && isRecent) {
-             positionsRef.current[f.id] = {
-                x: Math.random() * 80 + 10,
-                y: Math.random() * 60 + 10,
-                delay: Math.random() * 5,
-                duration: Math.random() * 10 + 15
-             };
-          }
-        });
-      }
-
-      // Build the final array to render
-      const toRender = fetched
-        .filter(f => positionsRef.current[f.id])
-        .map(f => ({
-          ...f,
-          ...positionsRef.current[f.id]
-        }));
-
-      setFireflies(toRender);
+      fsItems = fetched;
+      mergeAndRender();
       setIsLoading(false);
     }, (err) => {
       console.error("Error fetching fireflies:", err);
-      setError(t.fetchError);
+      if (srvItems.length === 0) setError(t.fetchError);
       setIsLoading(false);
     });
 
@@ -247,10 +278,23 @@ export default function Circles() {
         return;
       }
       if (typeof res.used === 'number') setUsageCount(res.used);
+      if (res.firefly) {
+        const f = res.firefly;
+        if (!positionsRef.current[f.id]) {
+          positionsRef.current[f.id] = {
+            x: Math.random() * 80 + 10,
+            y: Math.random() * 60 + 10,
+            delay: Math.random() * 5,
+            duration: Math.random() * 10 + 15
+          };
+        }
+        const withPos: FireflyData = { ...f, ...positionsRef.current[f.id] };
+        setFireflies((prev) => [withPos, ...prev.filter((item) => item.id !== f.id)]);
+      }
 
       setInput('');
       setIsInputExpanded(false);
-      // The new firefly appears through onSnapshot.
+      // Firestore fireflies also appear through onSnapshot.
 
     } catch (err) {
       console.error("Error sending firefly:", err);

@@ -21,6 +21,7 @@ const TRANSLATIONS = {
     invalidCred: "Email hoặc mật khẩu không hợp lệ.",
     emailInUse: "Tài khoản với email này đã tồn tại.",
     weakPassword: "Mật khẩu phải có ít nhất 6 ký tự.",
+    tooManyRequests: "Bạn thử quá nhiều lần. Vui lòng đợi một lát rồi thử lại.",
     genericError: "Đã xảy ra lỗi. Vui lòng thử lại.",
     nickname: "Biệt danh (Tùy chọn)",
     email: "Địa chỉ email",
@@ -48,6 +49,7 @@ const TRANSLATIONS = {
     invalidCred: "Invalid email or password.",
     emailInUse: "An account with this email already exists.",
     weakPassword: "Password should be at least 6 characters.",
+    tooManyRequests: "Too many attempts. Please wait a moment and try again.",
     genericError: "An error occurred. Please try again.",
     nickname: "Nickname (Optional)",
     email: "Email address",
@@ -95,7 +97,7 @@ export default function Auth() {
       await sendPasswordResetEmail(auth, email.trim());
     } catch (err) {
       // Same message either way, so the form does not reveal which emails have accounts.
-      console.error('Password reset error:', err);
+      console.warn('Password reset did not complete:', (err as { code?: string })?.code);
     }
     setInfo(t.resetSent);
   };
@@ -107,8 +109,8 @@ export default function Auth() {
       // The profile document is created on first sign-in by App.tsx.
       await signInWithPopup(auth, new GoogleAuthProvider());
     } catch (err: any) {
-      if (err?.code !== 'auth/popup-closed-by-user') {
-        console.error('Google sign-in error:', err);
+      if (err?.code !== 'auth/popup-closed-by-user' && err?.code !== 'auth/cancelled-popup-request') {
+        console.warn('Google sign-in error:', err?.code);
         setError(t.genericError);
       }
       setLoading(false);
@@ -129,11 +131,12 @@ export default function Auth() {
     setInfo('');
     setLoading(true);
 
+    const trimmedEmail = email.trim();
     try {
       if (isLogin) {
-        await signInWithEmailAndPassword(auth, email, password);
+        await signInWithEmailAndPassword(auth, trimmedEmail, password);
       } else {
-        const userCredential = await createUserWithEmailAndPassword(auth, email, password);
+        const userCredential = await createUserWithEmailAndPassword(auth, trimmedEmail, password);
         const user = userCredential.user;
 
         // Create user document in Firestore. The admin role is a custom claim
@@ -141,19 +144,27 @@ export default function Auth() {
         await setDoc(doc(db, 'users', user.uid), {
           uid: user.uid,
           email: user.email,
-          name: (name || t.anon).slice(0, 80),
+          name: (name.trim() || t.anon).slice(0, 80),
           createdAt: new Date().toISOString(),
         });
       }
     } catch (err: any) {
-      console.error("Auth error:", err);
-      if (err.code === 'auth/invalid-credential') {
+      const code = err?.code as string | undefined;
+      if (
+        code === 'auth/invalid-credential' ||
+        code === 'auth/wrong-password' ||
+        code === 'auth/user-not-found' ||
+        code === 'auth/invalid-email'
+      ) {
         setError(t.invalidCred);
-      } else if (err.code === 'auth/email-already-in-use') {
+      } else if (code === 'auth/email-already-in-use') {
         setError(t.emailInUse);
-      } else if (err.code === 'auth/weak-password') {
+      } else if (code === 'auth/weak-password') {
         setError(t.weakPassword);
+      } else if (code === 'auth/too-many-requests') {
+        setError(t.tooManyRequests);
       } else {
+        console.warn("Auth error:", code || err?.message);
         setError(t.genericError);
       }
       setLoading(false);

@@ -25,7 +25,12 @@ export default function WeeklyMood() {
   const [items, setItems] = useState<CheckIn[] | null>(null);
 
   useEffect(() => {
-    recentCheckIns(7).then(setItems).catch((err) => { console.error('recentCheckIns failed', err); setItems([]); });
+    const load = () => {
+      recentCheckIns(7).then(setItems).catch(() => setItems([]));
+    };
+    load();
+    window.addEventListener('zenv-checkins-updated', load);
+    return () => window.removeEventListener('zenv-checkins-updated', load);
   }, []);
 
   if (!items) return null;

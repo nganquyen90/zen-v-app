@@ -31,55 +31,195 @@ export function todayVN(date = new Date()) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' }).format(date);
 }
 
+function currentUid(): string | null {
+  return auth.currentUser?.uid || null;
+}
+
 function uid() {
-  const id = auth.currentUser?.uid;
+  const id = currentUid();
   if (!id) throw new Error('Not signed in');
   return id;
 }
 
+function isExpectedFirestoreError(err: unknown): boolean {
+  const code = String((err as { code?: string })?.code || '').toLowerCase();
+  const msg = String((err as { message?: string })?.message || '').toLowerCase();
+  return (
+    code.includes('permission-denied') ||
+    code.includes('unavailable') ||
+    code.includes('unauthenticated') ||
+    code.includes('failed-precondition') ||
+    msg.includes('insufficient permissions') ||
+    msg.includes('offline')
+  );
+}
+
+type DayRecord = { date: string; checkin?: number; relax?: number; journal?: number };
+
+function readLocalCheckIns(userId: string): CheckIn[] {
+  try {
+    const raw = localStorage.getItem(`zenv_checkins_${userId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as CheckIn[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalCheckIns(userId: string, items: CheckIn[]) {
+  try {
+    localStorage.setItem(`zenv_checkins_${userId}`, JSON.stringify(items.slice(-200)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function readLocalDays(userId: string): Record<string, DayRecord> {
+  try {
+    const raw = localStorage.getItem(`zenv_days_${userId}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, DayRecord>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalDays(userId: string, days: Record<string, DayRecord>) {
+  try {
+    localStorage.setItem(`zenv_days_${userId}`, JSON.stringify(days));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function notifyCheckinsUpdated() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('zenv-checkins-updated'));
+  }
+}
+
 /**
- * Writes are not awaited by the UI: Firestore keeps them in its offline cache
- * and sends them when the device is back online.
+ * Writes are saved immediately to per-user local storage and synced best-effort
+ * to Firestore so check-ins and the habit garden never fail on offline or
+ * restricted rulesets.
  */
 export function saveCheckIn(mood: Mood, tags: string[]): string {
-  const ref = doc(collection(db, 'users', uid(), 'checkins'));
+  const userId = uid();
+  const ref = doc(collection(db, 'users', userId, 'checkins'));
   const date = todayVN();
-  setDoc(ref, { mood, tags: tags.slice(0, 3), date, createdAt: Date.now() })
-    .catch((err) => console.error('saveCheckIn failed', err));
+  const cleanTags = tags.slice(0, 3);
+  const createdAt = Date.now();
+
+  const existing = readLocalCheckIns(userId);
+  existing.push({ id: ref.id, mood, tags: cleanTags, date, createdAt });
+  writeLocalCheckIns(userId, existing);
+
+  setDoc(ref, { mood, tags: cleanTags, date, createdAt })
+    .catch((err) => {
+      if (!isExpectedFirestoreError(err)) console.warn('saveCheckIn sync skipped', err);
+    });
   markActiveDay('checkin');
   return ref.id;
 }
 
 export function saveAfterMood(checkInId: string, afterMood: Mood) {
-  updateDoc(doc(db, 'users', uid(), 'checkins', checkInId), { afterMood })
-    .catch((err) => console.error('saveAfterMood failed', err));
+  const userId = uid();
+  const existing = readLocalCheckIns(userId);
+  const updated = existing.map((item) => (item.id === checkInId ? { ...item, afterMood } : item));
+  writeLocalCheckIns(userId, updated);
+  notifyCheckinsUpdated();
+
+  updateDoc(doc(db, 'users', userId, 'checkins', checkInId), { afterMood })
+    .catch((err) => {
+      if (!isExpectedFirestoreError(err)) console.warn('saveAfterMood sync skipped', err);
+    });
 }
 
 /** One document per day with any self-care activity; the garden grows with the number of days. */
 export function markActiveDay(kind: 'checkin' | 'relax' | 'journal') {
+  const userId = uid();
   const date = todayVN();
-  setDoc(doc(db, 'users', uid(), 'days', date), { date, [kind]: increment(1) }, { merge: true })
-    .catch((err) => console.error('markActiveDay failed', err));
+  const days = readLocalDays(userId);
+  const current = days[date] || { date };
+  days[date] = { ...current, date, [kind]: (current[kind] || 0) + 1 };
+  writeLocalDays(userId, days);
+  notifyCheckinsUpdated();
+
+  setDoc(doc(db, 'users', userId, 'days', date), { date, [kind]: increment(1) }, { merge: true })
+    .catch((err) => {
+      if (!isExpectedFirestoreError(err)) console.warn('markActiveDay sync skipped', err);
+    });
 }
 
 export async function countActiveDays(): Promise<number> {
-  const days = collection(db, 'users', uid(), 'days');
+  const userId = currentUid();
+  if (!userId) return 0;
+
+  const localDates = new Set(Object.keys(readLocalDays(userId)));
+  const daysCol = collection(db, 'users', userId, 'days');
+
   try {
-    return (await getCountFromServer(days)).data().count;
+    const snap = await getDocs(daysCol);
+    snap.forEach((d) => localDates.add(d.id));
+    return localDates.size;
   } catch {
-    // Offline: count what the local cache has, so the garden does not look reset.
-    return (await getDocsFromCache(days)).size;
+    try {
+      const cached = await getDocsFromCache(daysCol);
+      cached.forEach((d) => localDates.add(d.id));
+    } catch {
+      // Ignore cache miss
+    }
+    try {
+      if (localDates.size === 0) {
+        const serverCount = (await getCountFromServer(daysCol)).data().count;
+        return serverCount;
+      }
+    } catch {
+      // Ignore permission/offline error
+    }
+    return localDates.size;
   }
 }
 
 export async function recentCheckIns(days = 7): Promise<CheckIn[]> {
+  const userId = currentUid();
+  if (!userId) return [];
+
   const since = Date.now() - days * 24 * 3600 * 1000;
-  const snap = await getDocs(query(
-    collection(db, 'users', uid(), 'checkins'),
+  const byId = new Map<string, CheckIn>();
+  for (const item of readLocalCheckIns(userId)) {
+    if (item.createdAt >= since) byId.set(item.id, item);
+  }
+
+  const q = query(
+    collection(db, 'users', userId, 'checkins'),
     where('createdAt', '>=', since),
     orderBy('createdAt', 'asc'),
-  ));
-  return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CheckIn, 'id'>) }));
+  );
+
+  try {
+    const snap = await getDocs(q);
+    snap.forEach((d) => {
+      const remote = { id: d.id, ...(d.data() as Omit<CheckIn, 'id'>) };
+      const local = byId.get(d.id);
+      byId.set(d.id, local?.afterMood && !remote.afterMood ? { ...remote, afterMood: local.afterMood } : remote);
+    });
+  } catch {
+    try {
+      const cached = await getDocsFromCache(q);
+      cached.forEach((d) => {
+        if (!byId.has(d.id)) {
+          byId.set(d.id, { id: d.id, ...(d.data() as Omit<CheckIn, 'id'>) });
+        }
+      });
+    } catch {
+      // Ignore permission/cache miss and return local entries
+    }
+  }
+
+  return Array.from(byId.values()).sort((a, b) => a.createdAt - b.createdAt);
 }
 
 /** Garden stages by number of active days. Never goes down: missing a day costs nothing. */

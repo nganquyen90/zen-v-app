@@ -1,5 +1,6 @@
 {
   "name": "Zen-V",
   "description": "Your Mind, Your Rhythm. A minimalist mental wellness app for students featuring AI companionship, micro-interventions, and gamified self-care.",
-  "requestFramePermissions": ["microphone"]
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

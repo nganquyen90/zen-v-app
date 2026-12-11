@@ -27,7 +27,12 @@ export default function Garden({ compact = false, refreshKey = 0 }: { compact?: 
   const [days, setDays] = useState<number | null>(null);
 
   useEffect(() => {
-    countActiveDays().then(setDays).catch((err) => { console.error('countActiveDays failed', err); setDays(0); });
+    const load = () => {
+      countActiveDays().then(setDays).catch(() => setDays(0));
+    };
+    load();
+    window.addEventListener('zenv-checkins-updated', load);
+    return () => window.removeEventListener('zenv-checkins-updated', load);
   }, [refreshKey]);
 
   const d = days ?? 0;

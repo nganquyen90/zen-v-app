@@ -16,7 +16,12 @@ const callOpts = { secrets: [GEMINI_API_KEY] };
 
 let aiClient;
 function ai() {
-  if (!aiClient) aiClient = new GoogleGenAI({ apiKey: GEMINI_API_KEY.value() });
+  if (!aiClient) {
+    aiClient = new GoogleGenAI({
+      apiKey: GEMINI_API_KEY.value(),
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
   return aiClient;
 }
 
